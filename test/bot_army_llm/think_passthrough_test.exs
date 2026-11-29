@@ -25,6 +25,42 @@ defmodule BotArmyLlm.ThinkPassthroughTest do
     end
   end
 
+  describe "token cap" do
+    test "an explicit max_tokens becomes :token_cap; the lane default does not" do
+      assert Consumer.chat_opts(%{"max_tokens" => 400}, "background")[:token_cap] == 400
+      assert Consumer.chat_opts(%{"max_tokens" => 400}, "background")[:max_tokens] == 400
+      refute Keyword.has_key?(Consumer.chat_opts(%{}, "background"), :token_cap)
+
+      for bad <- [0, -5, "400", 1.5, nil] do
+        refute Keyword.has_key?(
+                 Consumer.chat_opts(%{"max_tokens" => bad}, "background"),
+                 :token_cap
+               )
+      end
+    end
+
+    test "native bodies carry options.num_predict, openai bodies carry max_tokens" do
+      msgs = [%{"role" => "user", "content" => "hi"}]
+
+      assert %{"options" => %{"num_predict" => 400}} =
+               LlmClient.messages_payload("m", msgs, [token_cap: 400], :native)
+
+      assert %{"max_tokens" => 400} =
+               LlmClient.messages_payload("m", msgs, [token_cap: 400], :openai)
+    end
+
+    test "think and the cap compose, and no cap leaves the body untouched" do
+      msgs = [%{"role" => "user", "content" => "hi"}]
+      body = LlmClient.messages_payload("m", msgs, [think: false, token_cap: 7], :native)
+      assert body["think"] == false
+      assert body["options"] == %{"num_predict" => 7}
+
+      bare = LlmClient.messages_payload("m", msgs, [], :native)
+      refute Map.has_key?(bare, "options")
+      refute Map.has_key?(LlmClient.messages_payload("m", msgs, [], :openai), "max_tokens")
+    end
+  end
+
   describe "messages_payload/4" do
     test "the chat-with-history body carries think, on both wire formats" do
       msgs = [%{"role" => "user", "content" => "hi"}]

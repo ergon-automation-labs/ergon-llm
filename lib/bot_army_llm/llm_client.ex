@@ -699,9 +699,7 @@ defmodule BotArmyLlm.LlmClient do
         end
 
       {:open, retry_after} ->
-        Logger.warning(
-          "Circuit open for #{key}, retry after #{retry_after}ms#{caller_tag(opts)}"
-        )
+        Logger.warning("Circuit open for #{key}, retry after #{retry_after}ms#{caller_tag(opts)}")
 
         try_providers(rest, text, complexity, opts)
     end
@@ -928,11 +926,31 @@ defmodule BotArmyLlm.LlmClient do
   # even when it asked not to (2026-11-29, a 2b spending its whole budget thinking).
   @doc false
   def messages_payload(model, messages, opts, format) do
-    Map.merge(
-      %{"model" => model, "messages" => messages, "stream" => false},
-      think_fields(opts, format)
-    )
+    %{"model" => model, "messages" => messages, "stream" => false}
+    |> deep_merge(think_fields(opts, format))
+    |> deep_merge(token_fields(opts, format))
   end
+
+  # Ollama generates until the model stops or the request times out: a small model that loops
+  # held a slot for 4-5 minutes on mini (2026-11-29, a 6000-token generation). The caller's cap
+  # has to reach the daemon: `options.num_predict` on /api/chat, `max_tokens` on /v1.
+  @doc false
+  def token_fields(opts, format) do
+    case Keyword.get(opts, :token_cap) do
+      n when is_integer(n) and n > 0 ->
+        case format do
+          :native -> %{"options" => %{"num_predict" => n}}
+          :openai -> %{"max_tokens" => n}
+        end
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp deep_merge(a, b),
+    do:
+      Map.merge(a, b, fn _k, x, y -> if is_map(x) and is_map(y), do: deep_merge(x, y), else: y end)
 
   # Reasoning models (qwen3.5 and kin) spend a small token budget on hidden thinking and
   # answer with an empty `content`. A caller that wants a short direct answer sends
@@ -979,14 +997,13 @@ defmodule BotArmyLlm.LlmClient do
 
     payload =
       Jason.encode!(
-        Map.merge(
-          %{
-            "model" => model,
-            "messages" => [%{"role" => "user", "content" => text}],
-            "stream" => false
-          },
-          think_fields(opts, :native)
-        )
+        %{
+          "model" => model,
+          "messages" => [%{"role" => "user", "content" => text}],
+          "stream" => false
+        }
+        |> deep_merge(think_fields(opts, :native))
+        |> deep_merge(token_fields(opts, :native))
       )
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
@@ -1015,14 +1032,13 @@ defmodule BotArmyLlm.LlmClient do
 
     payload =
       Jason.encode!(
-        Map.merge(
-          %{
-            "model" => model,
-            "messages" => [%{"role" => "user", "content" => text}],
-            "stream" => false
-          },
-          think_fields(opts, :openai)
-        )
+        %{
+          "model" => model,
+          "messages" => [%{"role" => "user", "content" => text}],
+          "stream" => false
+        }
+        |> deep_merge(think_fields(opts, :openai))
+        |> deep_merge(token_fields(opts, :openai))
       )
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
@@ -1325,7 +1341,7 @@ defmodule BotArmyLlm.LlmClient do
             do: requested_model,
             else: default_model
 
-        case ollama_call_messages(url, model, messages) do
+        case ollama_call_messages(url, model, messages, opts) do
           {:ok, completion} -> {:ok, %{completion: completion, model_used: model}}
           {:error, reason} -> {:error, busy_or(reason)}
         end

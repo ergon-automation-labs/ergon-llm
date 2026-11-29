@@ -452,6 +452,35 @@ defmodule BotArmyLlm.LlmClientTest do
       :ok
     end
 
+    test "complete_messages/2 sends the caller's token cap and think:false to Ollama on the wire" do
+      defmodule CapChecker do
+        def load_acceptable?, do: true
+        def best_ollama_node(_complexity, _node), do: best_ollama_node(:medium)
+
+        def best_ollama_node(_complexity),
+          do: {:ok, {Process.get(:capture_url), "ministral-3:8b"}}
+
+        def node_status, do: []
+      end
+
+      {port, _server} = start_capture_server()
+      Process.put(:capture_url, "http://127.0.0.1:#{port}")
+      Application.put_env(:bot_army_llm, :ollama_health_checker, CapChecker)
+
+      assert {:ok, %{completion: "pinned reply"}} =
+               LlmClient.complete_messages(
+                 [%{"role" => "user", "content" => "write me a short story"}],
+                 model: "ministral-3:8b",
+                 failed_providers: ["blackbox", "openrouter", "anthropic"],
+                 token_cap: 123,
+                 think: false
+               )
+
+      assert_receive {:captured_request, request}, 2_000
+      [_head, body] = String.split(request, "\r\n\r\n", parts: 2)
+      assert %{"options" => %{"num_predict" => 123}, "think" => false} = Jason.decode!(body)
+    end
+
     test "complete_messages/2 sends the pinned model to the pinned node" do
       # Regression: the multi-turn path (llm.request.chat) ignored opts[:model]
       # and hardcoded :medium, so a caller could not pick a model or a node.

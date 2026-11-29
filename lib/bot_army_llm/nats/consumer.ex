@@ -1526,6 +1526,7 @@ defmodule BotArmyLlm.NATS.Consumer do
     end)
     |> put_model_type(message)
     |> put_think(message)
+    |> put_token_cap(message)
     |> put_source(message)
     |> put_caller(message)
     |> put_uncensored_tier(message)
@@ -1763,6 +1764,16 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   # `think` is Ollama's switch for hidden reasoning. Only a real boolean is passed on;
   # anything else leaves the model's own default alone.
+  # A caller's own `max_tokens` is a promise about the answer's size, and Ollama only honours it if
+  # it is told (`num_predict`). The lane defaults (250/400/700) are not the caller's word, so they
+  # stay out: only a positive integer the request actually carried becomes `:token_cap`.
+  defp put_token_cap(opts, message) do
+    case Map.get(message, "max_tokens") do
+      n when is_integer(n) and n > 0 -> Keyword.put(opts, :token_cap, n)
+      _ -> opts
+    end
+  end
+
   defp put_think(opts, message) do
     case Map.get(message, "think") do
       value when is_boolean(value) -> Keyword.put(opts, :think, value)

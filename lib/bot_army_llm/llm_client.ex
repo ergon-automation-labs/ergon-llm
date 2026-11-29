@@ -934,10 +934,15 @@ defmodule BotArmyLlm.LlmClient do
   # Ollama generates until the model stops or the request times out: a small model that loops
   # held a slot for 4-5 minutes on mini (2026-11-29, a 6000-token generation). The caller's cap
   # has to reach the daemon: `options.num_predict` on /api/chat, `max_tokens` on /v1.
+  #
+  # Only for a request that also said `think: false`. num_predict counts the model's hidden
+  # reasoning, and a reasoning model given a cap without that switch spends it all thinking and
+  # answers with nothing: measured on mini, the 2b at cap 250 returned 0 characters of content
+  # (stop=length), the 4b 5. A caller that has not turned thinking off keeps the old behaviour.
   @doc false
   def token_fields(opts, format) do
-    case Keyword.get(opts, :token_cap) do
-      n when is_integer(n) and n > 0 ->
+    case {Keyword.get(opts, :token_cap), Keyword.get(opts, :think)} do
+      {n, false} when is_integer(n) and n > 0 ->
         case format do
           :native -> %{"options" => %{"num_predict" => n}}
           :openai -> %{"max_tokens" => n}

@@ -43,10 +43,20 @@ defmodule BotArmyLlm.ThinkPassthroughTest do
       msgs = [%{"role" => "user", "content" => "hi"}]
 
       assert %{"options" => %{"num_predict" => 400}} =
-               LlmClient.messages_payload("m", msgs, [token_cap: 400], :native)
+               LlmClient.messages_payload("m", msgs, [token_cap: 400, think: false], :native)
 
       assert %{"max_tokens" => 400} =
-               LlmClient.messages_payload("m", msgs, [token_cap: 400], :openai)
+               LlmClient.messages_payload("m", msgs, [token_cap: 400, think: false], :openai)
+    end
+
+    test "a cap without think:false is not forwarded: a thinking model would spend it all reasoning" do
+      msgs = [%{"role" => "user", "content" => "hi"}]
+
+      for opts <- [[token_cap: 400], [token_cap: 400, think: true]], fmt <- [:native, :openai] do
+        body = LlmClient.messages_payload("m", msgs, opts, fmt)
+        refute Map.has_key?(body, "options")
+        refute Map.has_key?(body, "max_tokens")
+      end
     end
 
     test "think and the cap compose, and no cap leaves the body untouched" do

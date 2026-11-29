@@ -619,6 +619,34 @@ defmodule BotArmyLlm.LlmClient do
 
   defp busy_or(reason), do: reason
 
+  # Which breaker a request's outcome is counted against. The `:ollama` provider fronts two
+  # very different things: local nodes, and ollama.com cloud models (`*:cloud`, `*-cloud`)
+  # served through the same daemon. Sharing one breaker let ollama.com's 429s (claude_bridge's
+  # cloud chats, 2026-11-29) open the circuit and refuse local-only work for 30-60s. Local-only
+  # requests (uncensored type or tier) always use the local key, whatever the model is called.
+  @doc false
+  @spec breaker_key(atom(), atom(), keyword()) :: atom()
+  def breaker_key(:ollama, complexity, opts) do
+    cond do
+      BotArmyLlm.ModelType.local_only?(complexity) -> :ollama
+      Keyword.get(opts, :uncensored_tier) -> :ollama
+      BotArmyLlm.ExecutionLane.cloud_model_name?(request_model(complexity, opts)) -> :ollama_cloud
+      true -> :ollama
+    end
+  end
+
+  def breaker_key(provider, _complexity, _opts), do: provider
+
+  defp request_model(complexity, opts) do
+    case Keyword.get(opts, :model) do
+      model when is_binary(model) and model not in ["", "auto"] ->
+        model
+
+      _ ->
+        BotArmyLlm.OllamaHealthChecker.configured_model(complexity)
+    end
+  end
+
   # Chain traversal
 
   defp try_providers({:error, _reason} = refused, _text, _complexity, _opts), do: refused
@@ -628,11 +656,13 @@ defmodule BotArmyLlm.LlmClient do
   end
 
   defp try_providers([provider | rest], text, complexity, opts) do
-    case BotArmyLlm.CircuitBreaker.allow?(provider) do
+    key = breaker_key(provider, complexity, opts)
+
+    case BotArmyLlm.CircuitBreaker.allow?(key) do
       :ok ->
         case call_provider(provider, text, complexity, opts) do
           {:ok, result} ->
-            BotArmyLlm.CircuitBreaker.record_success(provider)
+            BotArmyLlm.CircuitBreaker.record_success(key)
 
             Logger.info(
               "LLM provider #{provider} succeeded, model=#{result.model_used}#{caller_tag(opts)}"
@@ -654,12 +684,12 @@ defmodule BotArmyLlm.LlmClient do
             {:error, reason}
 
           {:error, :rate_limited} ->
-            BotArmyLlm.CircuitBreaker.record_failure(provider, :rate_limited)
+            BotArmyLlm.CircuitBreaker.record_failure(key, :rate_limited)
             Logger.warning("Provider #{provider} rate limited, trying next#{caller_tag(opts)}")
             try_providers(rest, text, complexity, opts)
 
           {:error, reason} ->
-            BotArmyLlm.CircuitBreaker.record_failure(provider, reason)
+            BotArmyLlm.CircuitBreaker.record_failure(key, reason)
 
             Logger.warning(
               "Provider #{provider} failed: #{inspect(reason)}, trying next#{caller_tag(opts)}"
@@ -1147,11 +1177,13 @@ defmodule BotArmyLlm.LlmClient do
   end
 
   defp try_providers_messages([provider | rest], messages, complexity, opts) do
-    case BotArmyLlm.CircuitBreaker.allow?(provider) do
+    key = breaker_key(provider, complexity, opts)
+
+    case BotArmyLlm.CircuitBreaker.allow?(key) do
       :ok ->
         case call_provider_messages(provider, messages, complexity, opts) do
           {:ok, result} ->
-            BotArmyLlm.CircuitBreaker.record_success(provider)
+            BotArmyLlm.CircuitBreaker.record_success(key)
 
             Logger.info(
               "LLM provider #{provider} succeeded (messages), model=#{result.model_used}#{caller_tag(opts)}"
@@ -1173,7 +1205,7 @@ defmodule BotArmyLlm.LlmClient do
             {:error, reason}
 
           {:error, :rate_limited} ->
-            BotArmyLlm.CircuitBreaker.record_failure(provider, :rate_limited)
+            BotArmyLlm.CircuitBreaker.record_failure(key, :rate_limited)
 
             Logger.warning(
               "Provider #{provider} rate limited (messages), trying next#{caller_tag(opts)}"
@@ -1182,7 +1214,7 @@ defmodule BotArmyLlm.LlmClient do
             try_providers_messages(rest, messages, complexity, opts)
 
           {:error, reason} ->
-            BotArmyLlm.CircuitBreaker.record_failure(provider, reason)
+            BotArmyLlm.CircuitBreaker.record_failure(key, reason)
 
             Logger.warning(
               "Provider #{provider} failed (messages): #{inspect(reason)}, trying next#{caller_tag(opts)}"

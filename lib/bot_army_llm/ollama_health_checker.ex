@@ -543,6 +543,16 @@ defmodule BotArmyLlm.OllamaHealthChecker do
     _ -> nil
   end
 
+  @doc """
+  The model this node-agnostic config names for a complexity: what a request with no model of
+  its own is served by. Used to tell, before the call, whether the request is a cloud one.
+  """
+  @spec configured_model(atom()) :: String.t()
+  def configured_model(complexity) when complexity in [:light, :medium, :heavy, :uncensored],
+    do: local_model_for(complexity)
+
+  def configured_model(_complexity), do: ""
+
   defp local_model_for(:light),
     do: BotArmyLibraryRuntime.ConfigLoader.get("OLLAMA_MODEL_LIGHT", "ministral-3:3b")
 

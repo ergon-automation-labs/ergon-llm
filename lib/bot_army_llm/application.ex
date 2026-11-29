@@ -31,6 +31,9 @@ defmodule BotArmyLlm.Application do
 
         # Circuit breakers for each LLM provider
         {BotArmyLlm.CircuitBreaker, :ollama},
+        # ollama.com cloud models (*:cloud, *-cloud) trip their own breaker: their 429s must not
+        # lock the local nodes behind the same provider atom.
+        {BotArmyLlm.CircuitBreaker, :ollama_cloud},
         {BotArmyLlm.CircuitBreaker, :local_ollama},
         {BotArmyLlm.CircuitBreaker, :blackbox},
         {BotArmyLlm.CircuitBreaker, :openrouter},

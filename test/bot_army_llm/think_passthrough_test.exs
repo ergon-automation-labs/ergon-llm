@@ -25,6 +25,20 @@ defmodule BotArmyLlm.ThinkPassthroughTest do
     end
   end
 
+  describe "messages_payload/4" do
+    test "the chat-with-history body carries think, on both wire formats" do
+      msgs = [%{"role" => "user", "content" => "hi"}]
+
+      assert %{"think" => false, "messages" => ^msgs, "stream" => false} =
+               LlmClient.messages_payload("m", msgs, [think: false], :native)
+
+      assert %{"reasoning_effort" => "none"} =
+               LlmClient.messages_payload("m", msgs, [think: false], :openai)
+
+      refute Map.has_key?(LlmClient.messages_payload("m", msgs, [], :native), "think")
+    end
+  end
+
   describe "think_fields/2" do
     test "native Ollama takes think as a boolean" do
       assert %{"think" => false} = LlmClient.think_fields([think: false], :native)

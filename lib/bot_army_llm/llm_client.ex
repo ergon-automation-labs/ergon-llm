@@ -893,6 +893,17 @@ defmodule BotArmyLlm.LlmClient do
     )
   end
 
+  # The chat-with-history body. `think` rides here too: it was honoured on the one-prompt
+  # paths only, so a companion's turn (system + recalled turns) reasoned in hidden tokens
+  # even when it asked not to (2026-11-29, a 2b spending its whole budget thinking).
+  @doc false
+  def messages_payload(model, messages, opts, format) do
+    Map.merge(
+      %{"model" => model, "messages" => messages, "stream" => false},
+      think_fields(opts, format)
+    )
+  end
+
   # Reasoning models (qwen3.5 and kin) spend a small token budget on hidden thinking and
   # answer with an empty `content`. A caller that wants a short direct answer sends
   # `think: false`; absent means the model's own default.
@@ -1313,11 +1324,7 @@ defmodule BotArmyLlm.LlmClient do
     timeout_ms = ollama_timeout_ms(opts)
 
     payload =
-      Jason.encode!(%{
-        "model" => model,
-        "messages" => messages,
-        "stream" => false
-      })
+      Jason.encode!(messages_payload(model, messages, opts, :native))
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
@@ -1344,11 +1351,7 @@ defmodule BotArmyLlm.LlmClient do
     timeout_ms = ollama_timeout_ms(opts)
 
     payload =
-      Jason.encode!(%{
-        "model" => model,
-        "messages" => messages,
-        "stream" => false
-      })
+      Jason.encode!(messages_payload(model, messages, opts, :openai))
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->

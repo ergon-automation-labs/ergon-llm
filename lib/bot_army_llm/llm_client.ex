@@ -685,14 +685,14 @@ defmodule BotArmyLlm.LlmClient do
 
           {:error, :rate_limited} ->
             BotArmyLlm.CircuitBreaker.record_failure(key, :rate_limited)
-            Logger.warning("Provider #{provider} rate limited, trying next#{caller_tag(opts)}")
+            Logger.warning("Provider #{key} rate limited, trying next#{caller_tag(opts)}")
             try_providers(rest, text, complexity, opts)
 
           {:error, reason} ->
             BotArmyLlm.CircuitBreaker.record_failure(key, reason)
 
             Logger.warning(
-              "Provider #{provider} failed: #{inspect(reason)}, trying next#{caller_tag(opts)}"
+              "Provider #{key} failed: #{inspect(reason)}, trying next#{caller_tag(opts)}"
             )
 
             try_providers(rest, text, complexity, opts)
@@ -700,7 +700,7 @@ defmodule BotArmyLlm.LlmClient do
 
       {:open, retry_after} ->
         Logger.warning(
-          "Circuit open for #{provider}, retry after #{retry_after}ms#{caller_tag(opts)}"
+          "Circuit open for #{key}, retry after #{retry_after}ms#{caller_tag(opts)}"
         )
 
         try_providers(rest, text, complexity, opts)
@@ -1208,7 +1208,7 @@ defmodule BotArmyLlm.LlmClient do
             BotArmyLlm.CircuitBreaker.record_failure(key, :rate_limited)
 
             Logger.warning(
-              "Provider #{provider} rate limited (messages), trying next#{caller_tag(opts)}"
+              "Provider #{key} rate limited (messages), trying next#{caller_tag(opts)}"
             )
 
             try_providers_messages(rest, messages, complexity, opts)
@@ -1217,7 +1217,7 @@ defmodule BotArmyLlm.LlmClient do
             BotArmyLlm.CircuitBreaker.record_failure(key, reason)
 
             Logger.warning(
-              "Provider #{provider} failed (messages): #{inspect(reason)}, trying next#{caller_tag(opts)}"
+              "Provider #{key} failed (messages): #{inspect(reason)}, trying next#{caller_tag(opts)}"
             )
 
             try_providers_messages(rest, messages, complexity, opts)
@@ -1225,7 +1225,7 @@ defmodule BotArmyLlm.LlmClient do
 
       {:open, retry_after} ->
         Logger.warning(
-          "Circuit open for #{provider} (messages), retry after #{retry_after}ms#{caller_tag(opts)}"
+          "Circuit open for #{key} (messages), retry after #{retry_after}ms#{caller_tag(opts)}"
         )
 
         try_providers_messages(rest, messages, complexity, opts)

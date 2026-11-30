@@ -78,8 +78,9 @@ defmodule BotArmyLlm.Application do
         # "round-robin" resolves against, so every bot shares one weighting
         {BotArmyLlm.NodeRotator, []},
 
-        # Per-node single-flight gate — one generation at a time per node, and a
-        # bounded wait behind it. Without this, "one at a time" was a hope.
+        # Per-node gate — a bounded number of generations per node (2, matched to
+        # ollama's own OLLAMA_NUM_PARALLEL), and a bounded wait behind them.
+        # Without this, "how many fit" was a hope.
         {BotArmyLlm.NodeQueue, []},
 
         # Local queue manager (tracks pending Ollama requests for visibility)

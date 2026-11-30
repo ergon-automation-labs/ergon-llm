@@ -1009,11 +1009,12 @@ defmodule BotArmyLlm.LlmClient do
     end
   end
 
-  # One generation at a time per node (see BotArmyLlm.NodeQueue). Wrapping the
-  # dispatch — the last thing between us and the hardware — means every local
-  # generation is gated, whichever wire format is configured and whichever lane
-  # asked. A refusal comes back shaped like a provider error, so a cloud-eligible
-  # job still falls through to a cloud provider and a local-only job refuses.
+  # A bounded number of generations per node (see BotArmyLlm.NodeQueue: two, the
+  # daemon's own slot count). Wrapping the dispatch — the last thing between us and
+  # the hardware — means every local generation is gated, whichever wire format is
+  # configured and whichever lane asked. A refusal comes back shaped like a provider
+  # error, so a cloud-eligible job still falls through to a cloud provider and a
+  # local-only job refuses.
   defp queued(url, model, fun, opts) do
     if BotArmyLlm.ExecutionLane.cloud_model_name?(model) do
       # An Ollama cloud model (`:cloud` / `-cloud`) runs on someone else's hardware; the

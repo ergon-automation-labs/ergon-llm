@@ -1,21 +1,39 @@
 defmodule BotArmyLlm.NodeQueue do
   @moduledoc """
-  One generation at a time per Ollama node, and a bounded wait behind it.
+  Two generations per Ollama node, and a bounded wait behind them.
 
   `OllamaHealthChecker` decides *which* node can take work. This decides *how
   much* work a node is already holding. They are different questions, and the
-  second one is about hardware: a node has one GPU, so a second concurrent
-  generation does not go faster — it makes both slower, and on a machine that is
-  also somebody's laptop it makes the machine unusable.
+  second one is about hardware: a node has one GPU, so concurrent generations
+  share it and each one slows down.
 
   Measured 2026-10-01: a three-word uncensored job sat `pending` for over ten
   minutes while local nodes were loaded, cloud-routed work finished in three
   seconds, and nothing anywhere bounded how many jobs could land on one node.
   This is that bound.
 
+  ## Why two and not one
+
+  One slot was right for a single-GPU box serving a 27B model, and wrong once the
+  models got small enough to fit twice. Measured 2026-11-30 on mini, two
+  concurrent 150-token 9B turns: **10.7 s / 10.8 s** against **3.5 s / 4.5 s**
+  solo — each turn ~2.4x slower, and more than twice the work done per second.
+  The window is symmetric, which is what proves real overlap (an asymmetric pair
+  would have been queueing).
+
+  Two is matched to the daemon's own `OLLAMA_NUM_PARALLEL=2`, not chosen for
+  throughput: a proxy limit above the daemon's slots asks ollama to queue inside
+  a process that answers no health probe, which is how a busy node came to look
+  broken. Three was tried and reverted — see the plist comments for the numbers.
+
+  Nothing here overrides the daemon. A generation on a wedged runner holds its
+  slot until the caller gives up (`max_wait_ms`), which is why the probe now asks
+  this queue whether a timeout means *busy* (see `busy?/1`).
+
   ## The rule
 
-    * a node runs `OLLAMA_NODE_MAX_CONCURRENCY` jobs at once (default 1)
+    * a node runs `OLLAMA_NODE_MAX_CONCURRENCY` jobs at once (code default 1;
+      both pillars set 2 to match the daemon's slots)
     * at most `OLLAMA_NODE_MAX_WAITING` more jobs wait behind them (default 2),
       first in first out
     * a job that waits longer than `OLLAMA_NODE_MAX_WAIT_MS` (default 600_000 —
@@ -143,6 +161,28 @@ defmodule BotArmyLlm.NodeQueue do
   end
 
   @doc """
+  Whether this node has work in it — a generation holding a slot, or a request
+  waiting for one.
+
+  This is what keeps a *busy* machine from being reported as a *broken* one. A
+  health probe is an ordinary one-token generation: it queues behind the same
+  `OLLAMA_NUM_PARALLEL` slots as real turns, so on a loaded node it can time out
+  at 15 s without the daemon being wrong in any way (2026-11-30: mini was marked
+  unhealthy by its own probe while a turn was running, and every caller got
+  `no_providers_available` in 0 ms while holding a ten-minute budget).
+
+  Reads across names: the queue keys slots by the node's name, but a caller may
+  ask with the name it has (`:air`) or the string it read from config (`"air"`).
+  """
+  @spec busy?(term()) :: boolean()
+  def busy?(key) do
+    case Process.whereis(server()) do
+      nil -> false
+      _pid -> GenServer.call(server(), {:busy?, key})
+    end
+  end
+
+  @doc """
   The capacity picture: whether local generation is paused, how many jobs each
   node runs and queues, and the limits that produced those numbers.
 
@@ -228,6 +268,10 @@ defmodule BotArmyLlm.NodeQueue do
 
   def handle_call(:status, _from, state) do
     {:reply, describe(state), state}
+  end
+
+  def handle_call({:busy?, key}, _from, state) do
+    {:reply, node_busy?(state, key), state}
   end
 
   def handle_call(:capacity_status, _from, state) do
@@ -416,6 +460,19 @@ defmodule BotArmyLlm.NodeQueue do
       if holding or waiting, do: key
     end)
   end
+
+  # A slot held or a request queued — the queue's own definition of "the machine
+  # is in use", which is the only reason a health probe is allowed to call a
+  # timed-out node busy instead of broken. A node this queue has never seen is
+  # not busy: silence is not work.
+  defp node_busy?(state, key) do
+    case Enum.find(Map.keys(state.nodes), &(to_string(&1) == to_string(key))) do
+      nil -> false
+      found -> Map.get(state.nodes, found) |> entry_busy?()
+    end
+  end
+
+  defp entry_busy?(node), do: map_size(node.holders) > 0 or node.waiting != []
 
   defp describe(state) do
     Map.new(state.nodes, fn {key, node} ->

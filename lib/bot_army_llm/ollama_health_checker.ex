@@ -6,6 +6,21 @@ defmodule BotArmyLlm.OllamaHealthChecker do
   Nodes exceeding the degraded latency threshold are marked unhealthy.
   Prometheus memory pressure is checked as a secondary signal.
 
+  ## Busy is not broken
+
+  The probe is a generation like any other, so it queues behind the node's real
+  slots. On a loaded machine it can lose the race to its own timeout — and until
+  2026-11-30 that marked the node unhealthy, which turned a busy machine into
+  `no_providers_available` in 0 ms for callers holding a ten-minute budget.
+
+  A probe that times out is now read together with `BotArmyLlm.NodeQueue`: with a
+  slot held or a request waiting, the node stays **healthy but busy** (it can take
+  the turn, and is ranked behind any idle node), and a caller who named it is still
+  served. A refused connection stays unhealthy whatever the queue says — a daemon
+  that is gone is not a daemon that is working. A timeout with an empty queue is
+  also still unhealthy: that is a runner wedged with nobody using it, and
+  `make restart-ollama-mini` is the fix, not a longer wait.
+
   ## Routing
   - best_ollama_node/1 returns the lowest-latency healthy node for the given
     complexity, considering only nodes that are not `explicit_only`
@@ -291,6 +306,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
           latency_ms: nil,
           last_probe_at: nil,
           healthy: false,
+          busy: false,
           memory_pressure: nil,
           cpu_load: nil,
           enabled: true,
@@ -309,6 +325,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
           latency_ms: nil,
           last_probe_at: nil,
           healthy: false,
+          busy: false,
           memory_pressure: nil,
           cpu_load: nil,
           enabled: true,
@@ -377,7 +394,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
 
   defp probe_node(_name, node, _probe_model, _degraded_latency_ms, _timeout_ms)
        when node.urls == [] do
-    %{node | healthy: false, latency_ms: nil}
+    node |> Map.put(:healthy, false) |> Map.put(:busy, false) |> Map.put(:latency_ms, nil)
   end
 
   defp probe_node(name, node, probe_model, degraded_latency_ms, timeout_ms) do
@@ -420,6 +437,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
           | url: url,
             latency_ms: latency,
             healthy: healthy,
+            busy: false,
             last_probe_at: DateTime.utc_now(),
             memory_pressure: memory_pressure,
             cpu_load: cpu_load
@@ -430,17 +448,58 @@ defmodule BotArmyLlm.OllamaHealthChecker do
 
         case rest do
           [] ->
-            %{
-              node
-              | latency_ms: nil,
-                healthy: false,
-                last_probe_at: DateTime.utc_now()
-            }
+            busy? = busy_rather_than_broken?(name, reason)
+
+            if busy? do
+              Logger.info(
+                "Ollama node #{name}: probe timed out with work in the queue — busy, not unhealthy"
+              )
+            end
+
+            node
+            |> Map.put(:latency_ms, nil)
+            |> Map.put(:healthy, busy?)
+            |> Map.put(:busy, busy?)
+            |> Map.put(:last_probe_at, DateTime.utc_now())
 
           _ ->
             probe_urls(name, node, rest, probe_model, degraded_latency_ms, timeout_ms)
         end
     end
+  end
+
+  # A probe that times out is not evidence of a broken daemon when the queue says
+  # somebody is using the machine. The probe is a generation like any other and
+  # waits behind the node's real slots (ollama holds `OLLAMA_NUM_PARALLEL` of
+  # them), so on a loaded node it can lose the race to its own 15 s timeout — at
+  # which point marking the node unhealthy turns "busy" into "there are no
+  # providers", in 0 ms, for every caller, while each of them still had minutes
+  # of budget to wait (`max_wait_ms`).
+  #
+  # A refused connection is a different fact and stays unhealthy: the daemon is
+  # not there, no queue can explain it, and the work it claims to hold is already
+  # dead (its caller will time out and release the slot).
+  @queueing_failures [:timeout, :checkout, :connect_timeout]
+
+  defp busy_rather_than_broken?(name, reason) do
+    queueing_failure?(reason) and queue_busy?(name)
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp queueing_failure?(%HTTPoison.Error{reason: reason}), do: queueing_failure?(reason)
+  defp queueing_failure?({:timeout, _}), do: true
+  defp queueing_failure?(reason), do: reason in @queueing_failures
+
+  # The queue is a sibling process; a bot whose guard is missing must still probe.
+  defp queue_busy?(name) do
+    BotArmyLlm.NodeQueue.busy?(name)
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
   end
 
   # Ordered names for one node: `OLLAMA_URLS` / `OLLAMA_MINI_URLS` (comma
@@ -593,9 +652,14 @@ defmodule BotArmyLlm.OllamaHealthChecker do
 
   defp node_healthy?(node), do: node.healthy == true and node.url not in [nil, ""]
 
+  # A busy node is healthy but not attractive: it can take a turn, and will, but
+  # only after the idle machine has been offered it. Without this penalty the
+  # lowest `latency_ms` wins and a busy node reports nil (0), so "busy" would have
+  # out-ranked "idle" — routing straight into the queue it was trying to avoid.
   defp latency_rank(node) do
-    penalty = if (node.memory_pressure || 0) > 0.7, do: 5_000, else: 0
-    (node.latency_ms || 0) + penalty
+    memory = if (node.memory_pressure || 0) > 0.7, do: 5_000, else: 0
+    busy = if Map.get(node, :busy, false), do: 60_000, else: 0
+    (node.latency_ms || 0) + memory + busy
   end
 
   defp explicit_node_result(nodes, wanted, complexity) do

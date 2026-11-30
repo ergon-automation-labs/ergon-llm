@@ -61,6 +61,57 @@ defmodule BotArmyLlm.UncensoredTierTest do
                UncensoredTier.apply([uncensored_tier: :light], :uncensored)
     end
 
+    test "a tier that names several nodes offers them as a chain, and pins none" do
+      System.put_env(
+        "OLLAMA_UNCENSORED_TIERS",
+        Jason.encode!(%{"light" => %{"model" => "m", "nodes" => ["mini", "air"]}})
+      )
+
+      assert {:ok, opts} = UncensoredTier.apply([uncensored_tier: :light], :uncensored)
+      assert opts[:model] == "m"
+      assert opts[:ollama_nodes] == ["mini", "air"]
+      refute Keyword.has_key?(opts, :ollama_node)
+    end
+
+    test "a caller's own node beats the tier's list, and the list is dropped" do
+      System.put_env(
+        "OLLAMA_UNCENSORED_TIERS",
+        Jason.encode!(%{"light" => %{"model" => "m", "nodes" => ["mini", "air"]}})
+      )
+
+      assert {:ok, opts} =
+               UncensoredTier.apply(
+                 [uncensored_tier: :light, ollama_node: "air"],
+                 :uncensored
+               )
+
+      assert opts[:ollama_node] == "air"
+      refute Keyword.has_key?(opts, :ollama_nodes)
+    end
+
+    test "the list is cleaned and deduplicated, so a pillar typo is not a node name" do
+      System.put_env(
+        "OLLAMA_UNCENSORED_TIERS",
+        Jason.encode!(%{
+          "light" => %{"model" => "m", "nodes" => ["mini", " ", 7, "mini", " air "]}
+        })
+      )
+
+      assert {:ok, opts} = UncensoredTier.apply([uncensored_tier: :light], :uncensored)
+      assert opts[:ollama_nodes] == ["mini", "air"]
+    end
+
+    test "an empty list is no list: the tier keeps its single node" do
+      System.put_env(
+        "OLLAMA_UNCENSORED_TIERS",
+        Jason.encode!(%{"heavy" => %{"model" => "m", "node" => "mini", "nodes" => []}})
+      )
+
+      assert {:ok, opts} = UncensoredTier.apply([uncensored_tier: :heavy], :uncensored)
+      assert opts[:ollama_node] == "mini"
+      refute Keyword.has_key?(opts, :ollama_nodes)
+    end
+
     test "unreadable config is the same as unset" do
       for bad <- ["nope", "[]", ~s({"heavy":{"model":""}}), ~s({"heavy":"m"})] do
         System.put_env("OLLAMA_UNCENSORED_TIERS", bad)

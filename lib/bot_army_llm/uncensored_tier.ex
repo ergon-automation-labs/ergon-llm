@@ -9,6 +9,14 @@ defmodule BotArmyLlm.UncensoredTier do
   as a JSON object `{"light": {"model": "...", "node": ""}, "heavy": {...}}`. A blank node
   means the best local node; a named node pins the tier to the machine that holds its model.
 
+  A tier may also name several nodes — `"nodes": ["mini", "air"]`. One node pins the tier to
+  that machine; several are tried in the order the pillar wrote them, and the first machine that
+  will take the turn answers. The order is deliberately not rotated: a tier is a *speed* promise
+  ("light" is the short answer), so a weighted schedule would hand a share of short turns to the
+  slower machine. The same key under `local_ollama` *is* a spread, because that source fills
+  machines rather than promising a speed — same names, two promises. Both are cleaned by
+  `BotArmyLlm.LocalOllama.nodes_of/1`, so one pillar cannot mean two things.
+
   No model is named in code. A tier that is asked for and not configured is refused by name
   (`{:model_not_configured, {:uncensored, tier}}`) rather than answered by some other model: a
   silent swap changes the voice, the speed and what the answer costs, and nothing in the reply
@@ -54,16 +62,35 @@ defmodule BotArmyLlm.UncensoredTier do
 
   defp resolve(opts, tier) do
     case entry(tier) do
-      {:ok, %{"model" => model, "node" => node}} ->
+      {:ok, %{"model" => model} = found} ->
         opts =
           opts
           |> put_unless_named(:model, model)
-          |> put_unless_named(:ollama_node, node)
+          |> put_nodes(found)
 
         {:ok, opts}
 
       :error ->
         {:error, {:model_not_configured, {:uncensored, tier}}}
+    end
+  end
+
+  # A caller that already named a node — or a list of them — keeps its own. A tier's list is
+  # never widened behind a caller's back, and a caller's single node is never silently turned
+  # into a search: naming a machine is a statement about where the work may run.
+  defp put_nodes(opts, %{"nodes" => [_ | _] = nodes}) do
+    if named?(opts, :ollama_node) or named?(opts, :ollama_nodes),
+      do: opts,
+      else: Keyword.put(opts, :ollama_nodes, nodes)
+  end
+
+  defp put_nodes(opts, found), do: put_unless_named(opts, :ollama_node, found["node"])
+
+  defp named?(opts, key) do
+    case Keyword.get(opts, key) do
+      value when is_binary(value) -> String.trim(value) not in ["", "auto"]
+      value when is_list(value) -> value != []
+      _ -> false
     end
   end
 
@@ -75,14 +102,19 @@ defmodule BotArmyLlm.UncensoredTier do
   end
 
   @doc "The configured entry for a tier, or `:error`."
-  @spec entry(atom()) :: {:ok, %{String.t() => String.t()}} | :error
+  @spec entry(atom()) :: {:ok, %{required(String.t()) => String.t() | [String.t()]}} | :error
   def entry(tier) when tier in [:light, :heavy] do
     with raw when is_binary(raw) <-
            BotArmyLibraryRuntime.ConfigLoader.get("OLLAMA_UNCENSORED_TIERS"),
          {:ok, %{} = tiers} <- Jason.decode(raw),
          %{"model" => model} = found when is_binary(model) and model != "" <-
            Map.get(tiers, Atom.to_string(tier)) do
-      {:ok, %{"model" => model, "node" => clean_node(found["node"])}}
+      {:ok,
+       %{
+         "model" => model,
+         "node" => clean_node(found["node"]),
+         "nodes" => BotArmyLlm.LocalOllama.nodes_of(found["nodes"])
+       }}
     else
       _ -> :error
     end

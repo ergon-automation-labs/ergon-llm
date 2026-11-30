@@ -817,7 +817,7 @@ defmodule BotArmyLlm.LlmClient do
     # Use model from opts if provided, otherwise let health checker decide
     requested_model = Keyword.get(opts, :model)
 
-    case best_ollama_node_for(complexity, opts) do
+    case ollama_target(complexity, opts) do
       {:ok, {url, default_model}} ->
         model =
           if is_binary(requested_model) and requested_model != "auto",
@@ -831,6 +831,25 @@ defmodule BotArmyLlm.LlmClient do
 
       {:error, reason} ->
         {:error, {:ollama_unavailable, reason}}
+    end
+  end
+
+  # A tier that names one node asks for that node; one that names several is a fallback chain, in
+  # the pillar's order, and the first machine that will take the turn answers. The list is not
+  # rotated here even though `order_nodes/1` exists for it: a tier promises a speed, and the
+  # weighted schedule would hand a share of short turns to whichever machine is slower. A node the
+  # health view refuses is passed over by name, so the refusal that reaches the caller still says
+  # which machines were tried.
+  defp ollama_target(complexity, opts) do
+    case Keyword.get(opts, :ollama_nodes) do
+      [_ | _] = nodes ->
+        BotArmyLlm.LocalOllama.first_usable(
+          nodes,
+          &best_ollama_node_for(complexity, Keyword.put(opts, :ollama_node, &1))
+        )
+
+      _ ->
+        best_ollama_node_for(complexity, opts)
     end
   end
 

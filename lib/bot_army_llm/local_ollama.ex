@@ -88,7 +88,14 @@ defmodule BotArmyLlm.LocalOllama do
     end
   end
 
-  defp nodes_of(list) when is_list(list) do
+  @doc """
+  The node names an entry offers, cleaned: text only, trimmed, blanks dropped, repeats once.
+
+  Public because a tier entry may name nodes too, and "`["mini", "air"]`" has to mean the
+  same thing in both places — a second reader of the same key would drift from this one.
+  """
+  @spec nodes_of(term()) :: [String.t()]
+  def nodes_of(list) when is_list(list) do
     list
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)
@@ -96,7 +103,7 @@ defmodule BotArmyLlm.LocalOllama do
     |> Enum.uniq()
   end
 
-  defp nodes_of(_other), do: []
+  def nodes_of(_other), do: []
 
   defp blank_to_nil(value) when is_binary(value) do
     case String.trim(value) do

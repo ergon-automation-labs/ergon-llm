@@ -818,11 +818,16 @@ defmodule BotArmyLlm.LlmClient do
     requested_model = Keyword.get(opts, :model)
 
     case ollama_target(complexity, opts) do
-      {:ok, {url, default_model}} ->
+      {:ok, {node, url, default_model}} ->
         model =
           if is_binary(requested_model) and requested_model != "auto",
             do: requested_model,
             else: default_model
+
+        # Which machine answered is the question every "why is she slow?" starts with, and a
+        # multi-node tier made it unanswerable from the reply: the response carries the model
+        # and the provider, never the node. One line here is what turns the latency into a name.
+        Logger.info("[ollama] #{model} on #{node || "the best local node"}#{caller_tag(opts)}")
 
         case ollama_call(url, model, text, opts) do
           {:ok, completion} -> {:ok, %{completion: completion, model_used: model}}
@@ -843,13 +848,15 @@ defmodule BotArmyLlm.LlmClient do
   defp ollama_target(complexity, opts) do
     case Keyword.get(opts, :ollama_nodes) do
       [_ | _] = nodes ->
-        BotArmyLlm.LocalOllama.first_usable(
-          nodes,
-          &best_ollama_node_for(complexity, Keyword.put(opts, :ollama_node, &1))
-        )
+        BotArmyLlm.LocalOllama.first_usable(nodes, fn node ->
+          with {:ok, {url, default_model}} <-
+                 best_ollama_node_for(complexity, Keyword.put(opts, :ollama_node, node)),
+               do: {:ok, {node, url, default_model}}
+        end)
 
       _ ->
-        best_ollama_node_for(complexity, opts)
+        with {:ok, {url, default_model}} <- best_ollama_node_for(complexity, opts),
+             do: {:ok, {nil, url, default_model}}
     end
   end
 

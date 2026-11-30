@@ -814,11 +814,22 @@ defmodule BotArmyLlm.LlmClient do
   end
 
   defp call_ollama(text, complexity, opts) do
-    # Use model from opts if provided, otherwise let health checker decide
-    requested_model = Keyword.get(opts, :model)
+    with {:ok, target} <- ollama_turn(complexity, opts) do
+      case ollama_call(target.url, target.model, text, opts) do
+        {:ok, completion} -> {:ok, %{completion: completion, model_used: target.model}}
+        {:error, reason} -> {:error, busy_or(reason)}
+      end
+    end
+  end
 
+  # The machine, the URL and the model for one local turn — the one decision both call paths share.
+  # The chat path used to call `best_ollama_node_for/2` itself, which is how a tier's `nodes` list
+  # could be honoured on a single-turn call and silently ignored on every `llm.request.chat`.
+  defp ollama_turn(complexity, opts) do
     case ollama_target(complexity, opts) do
       {:ok, {node, url, default_model}} ->
+        requested_model = Keyword.get(opts, :model)
+
         model =
           if is_binary(requested_model) and requested_model != "auto",
             do: requested_model,
@@ -829,10 +840,7 @@ defmodule BotArmyLlm.LlmClient do
         # and the provider, never the node. One line here is what turns the latency into a name.
         Logger.info("[ollama] #{model} on #{node || "the best local node"}#{caller_tag(opts)}")
 
-        case ollama_call(url, model, text, opts) do
-          {:ok, completion} -> {:ok, %{completion: completion, model_used: model}}
-          {:error, reason} -> {:error, busy_or(reason)}
-        end
+        {:ok, %{node: node, url: url, model: model}}
 
       {:error, reason} ->
         {:error, {:ollama_unavailable, reason}}
@@ -1362,23 +1370,14 @@ defmodule BotArmyLlm.LlmClient do
   defp call_ollama_messages(messages, complexity, opts) do
     # Mirrors call_provider/4 — the multi-turn path used by llm.request.chat was
     # pinned to :medium and dropped opts[:model] entirely, so a caller could not
-    # choose a model or a node on the chat path.
-    requested_model = Keyword.get(opts, :model)
-
-    case best_ollama_node_for(complexity, opts) do
-      {:ok, {url, default_model}} ->
-        model =
-          if is_binary(requested_model) and requested_model != "auto",
-            do: requested_model,
-            else: default_model
-
-        case ollama_call_messages(url, model, messages, opts) do
-          {:ok, completion} -> {:ok, %{completion: completion, model_used: model}}
-          {:error, reason} -> {:error, busy_or(reason)}
-        end
-
-      {:error, reason} ->
-        {:error, {:ollama_unavailable, reason}}
+    # choose a model or a node on the chat path. It must also resolve through
+    # ollama_turn/2: a tier that lists several nodes is a fallback chain, and the chat
+    # path is the one every bot and every character actually uses.
+    with {:ok, target} <- ollama_turn(complexity, opts) do
+      case ollama_call_messages(target.url, target.model, messages, opts) do
+        {:ok, completion} -> {:ok, %{completion: completion, model_used: target.model}}
+        {:error, reason} -> {:error, busy_or(reason)}
+      end
     end
   end
 

@@ -119,4 +119,29 @@ defmodule BotArmyLlm.TierNodesTest do
     assert log =~ ~s({:node_unhealthy, "mini"})
     assert_received {:asked, "mini"}
   end
+
+  # The chat path is the one every bot uses (`llm.request.chat`), and it had its own copy of the
+  # node choice: it called `best_ollama_node_for/2` directly, so a tier's nodes list was honoured
+  # on a single-turn `complete/2` and ignored on every conversation. This is the same fallback,
+  # asked through the multi-turn door.
+  test "the chat path walks the same chain as the single-turn path" do
+    {port, _server} = start_server(~s({"message":{"content":"from air"}}))
+    Application.put_env(:bot_army_llm, :tier_test_url, "http://127.0.0.1:#{port}")
+
+    System.put_env(
+      "OLLAMA_UNCENSORED_TIERS",
+      Jason.encode!(%{"light" => %{"model" => "m-light", "nodes" => ["mini", "air"]}})
+    )
+
+    messages = [%{"role" => "user", "content" => "hi"}]
+
+    assert {:ok, %{completion: "from air", model_used: "m-light"}} =
+             LlmClient.complete_messages(messages,
+               model_type: :uncensored,
+               uncensored_tier: :light
+             )
+
+    assert_received {:asked, "mini"}
+    assert_received {:asked, "air"}
+  end
 end

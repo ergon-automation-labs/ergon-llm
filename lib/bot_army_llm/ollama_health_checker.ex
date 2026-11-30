@@ -409,6 +409,15 @@ defmodule BotArmyLlm.OllamaHealthChecker do
   defp probe_urls(name, node, [url | rest], probe_model, degraded_latency_ms, timeout_ms) do
     start = System.monotonic_time(:millisecond)
 
+    # Whether the machine was already at work when this probe was *sent*. The probe
+    # queues behind those slots, so a 15 s timeout can fire after the last real turn
+    # finished — measured 2026-11-30 11:55:02 on air: two 2b turns saturated both
+    # slots, the probe queued, the turns ended, the probe timed out into an empty
+    # queue, and air was demoted for a minute (the next light turn went to mini).
+    # The evidence of load is what was true when the probe was sent, not when it
+    # gave up.
+    busy_at_start = queue_busy?(name)
+
     case send_probe(url, probe_model, timeout_ms) do
       :ok ->
         latency = System.monotonic_time(:millisecond) - start
@@ -417,7 +426,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
         # A probe slower than the threshold is a loaded machine, not a sick one, when
         # the queue says the load is ours — the same rule as the timeout branch below.
         # Without it the degraded-latency path re-creates the bug at 8 s instead of 15.
-        busy = latency >= degraded_latency_ms and queue_busy?(name)
+        busy = latency >= degraded_latency_ms and (busy_at_start or queue_busy?(name))
         healthy = latency < degraded_latency_ms or busy
 
         cond do
@@ -461,7 +470,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
 
         case rest do
           [] ->
-            busy? = busy_rather_than_broken?(name, reason)
+            busy? = busy_rather_than_broken?(name, reason, busy_at_start)
 
             if busy? do
               Logger.info(
@@ -494,8 +503,8 @@ defmodule BotArmyLlm.OllamaHealthChecker do
   # dead (its caller will time out and release the slot).
   @queueing_failures [:timeout, :checkout, :connect_timeout]
 
-  defp busy_rather_than_broken?(name, reason) do
-    queueing_failure?(reason) and queue_busy?(name)
+  defp busy_rather_than_broken?(name, reason, busy_at_start) do
+    queueing_failure?(reason) and (busy_at_start or queue_busy?(name))
   rescue
     _ -> false
   catch

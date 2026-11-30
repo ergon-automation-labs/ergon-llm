@@ -136,6 +136,26 @@ defmodule BotArmyLlm.OllamaBusyIsNotUnhealthyTest do
     assert url == "http://127.0.0.1:#{port}"
   end
 
+  test "a probe that queued behind work stays busy after the work finishes", %{port: port} do
+    start_queue()
+    url = "http://127.0.0.1:#{port}"
+    publish(url)
+    holder = hold(url)
+
+    # The live case, 2026-11-30 11:55:02 on air: the probe is sent while both slots are
+    # working, then the turns finish, then the probe times out into an empty queue.
+    # Reading the queue only at failure time called that "unhealthy" and demoted a
+    # machine that had been busy a second earlier.
+    {:noreply, probing} = OllamaHealthChecker.handle_info(:probe, state(port, 2_500))
+    assert probing.probe_in_flight
+
+    send(holder, :release)
+    assert_receive {:probe_result, settled}, 10_000
+
+    assert settled.nodes.air.healthy
+    assert settled.nodes.air.busy
+  end
+
   test "a probe that times out with an empty queue is unhealthy", %{port: port} do
     start_queue()
 

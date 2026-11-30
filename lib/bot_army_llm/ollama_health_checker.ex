@@ -414,12 +414,25 @@ defmodule BotArmyLlm.OllamaHealthChecker do
         latency = System.monotonic_time(:millisecond) - start
         memory_pressure = check_memory_pressure(name)
         cpu_load = check_cpu_load(url)
-        healthy = latency < degraded_latency_ms
+        # A probe slower than the threshold is a loaded machine, not a sick one, when
+        # the queue says the load is ours — the same rule as the timeout branch below.
+        # Without it the degraded-latency path re-creates the bug at 8 s instead of 15.
+        busy = latency >= degraded_latency_ms and queue_busy?(name)
+        healthy = latency < degraded_latency_ms or busy
 
-        unless healthy do
-          Logger.warning(
-            "Ollama node #{name} probe latency #{latency}ms exceeds #{degraded_latency_ms}ms threshold"
-          )
+        cond do
+          busy ->
+            Logger.info(
+              "Ollama node #{name}: probe took #{latency}ms with work in the queue — busy, not unhealthy"
+            )
+
+          not healthy ->
+            Logger.warning(
+              "Ollama node #{name} probe latency #{latency}ms exceeds #{degraded_latency_ms}ms threshold"
+            )
+
+          true ->
+            :ok
         end
 
         if url != node.url do
@@ -437,7 +450,7 @@ defmodule BotArmyLlm.OllamaHealthChecker do
           | url: url,
             latency_ms: latency,
             healthy: healthy,
-            busy: false,
+            busy: busy,
             last_probe_at: DateTime.utc_now(),
             memory_pressure: memory_pressure,
             cpu_load: cpu_load

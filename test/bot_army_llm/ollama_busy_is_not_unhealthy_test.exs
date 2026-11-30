@@ -167,6 +167,61 @@ defmodule BotArmyLlm.OllamaBusyIsNotUnhealthyTest do
     refute settled.nodes.air.busy
   end
 
+  # An ollama that answers, but takes its time: the degraded-latency path, where the
+  # same bug lived at 8 s instead of 15 s.
+  defp slow_listener(delay_ms) do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    acceptor =
+      spawn(fn ->
+        case :gen_tcp.accept(listen, 30_000) do
+          {:ok, socket} ->
+            Process.sleep(delay_ms)
+            :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+            Process.sleep(200)
+            :gen_tcp.close(socket)
+
+          _ ->
+            :ok
+        end
+      end)
+
+    on_exit(fn ->
+      Process.exit(acceptor, :kill)
+      :gen_tcp.close(listen)
+    end)
+
+    port
+  end
+
+  test "a probe slower than the threshold is busy, not unhealthy, when work is queued" do
+    start_queue()
+    port = slow_listener(1_200)
+    url = "http://127.0.0.1:#{port}"
+    publish(url)
+    hold(url)
+
+    settled = probe(%{state(port, 5_000) | degraded_latency_ms: 500})
+
+    assert settled.nodes.air.healthy
+    assert settled.nodes.air.busy
+    assert settled.nodes.air.latency_ms >= 500
+
+    assert {:reply, {:ok, _}, _} =
+             OllamaHealthChecker.handle_call({:best_node, :light, "air"}, self(), settled)
+  end
+
+  test "a slow probe with an empty queue is still unhealthy" do
+    start_queue()
+    port = slow_listener(1_200)
+
+    settled = probe(%{state(port, 5_000) | degraded_latency_ms: 500})
+
+    refute settled.nodes.air.healthy
+    refute settled.nodes.air.busy
+  end
+
   test "a busy node loses to an idle one when routing has a choice", %{port: port} do
     start_queue()
     url = "http://127.0.0.1:#{port}"

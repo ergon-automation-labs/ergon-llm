@@ -440,4 +440,91 @@ defmodule BotArmyLlm.TriageQueueTest do
       assert map_size(breakers) == 1
     end
   end
+
+  describe "a slot is released when its dispatch cannot complete" do
+    defp blocked(test) do
+      fn item ->
+        send(test, {:running, item.id, self()})
+        Process.sleep(:infinity)
+      end
+    end
+
+    test "a dispatch killed from outside frees its slot and is counted as lost" do
+      q = start(slots: 1, dispatch: blocked(self()))
+      TriageQueue.enqueue(q, item("a", "interactive"))
+      TriageQueue.enqueue(q, item("b", "interactive"))
+      TriageQueue.tick(q)
+      assert_receive {:running, "a", pid}
+      assert TriageQueue.status(q).in_flight == 1
+
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, _, _, _}
+
+      assert %{in_flight: 0, lost_total: 1} = TriageQueue.status(q)
+      TriageQueue.tick(q)
+      assert_receive {:running, "b", _}
+    end
+
+    test "a dispatch that crashes frees its slot" do
+      q = start(slots: 1, dispatch: fn _ -> raise "boom" end)
+      TriageQueue.enqueue(q, item("a", "interactive"))
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        TriageQueue.tick(q)
+        Process.sleep(50)
+      end)
+
+      assert %{in_flight: 0, lost_total: 1} = TriageQueue.status(q)
+    end
+
+    test "a dispatch that returns normally is not lost" do
+      q = start(slots: 1)
+      TriageQueue.enqueue(q, item("a", "interactive"))
+      TriageQueue.tick(q)
+      Process.sleep(30)
+      assert %{in_flight: 0, lost_total: 0} = TriageQueue.status(q)
+    end
+
+    test "a lost dispatch runs the item's on_lost with the reason" do
+      test = self()
+      q = start(slots: 1, dispatch: blocked(test))
+
+      TriageQueue.enqueue(
+        q,
+        item("a", "interactive", %{on_lost: fn reason -> send(test, {:lost, reason}) end})
+      )
+
+      TriageQueue.tick(q)
+      assert_receive {:running, "a", pid}
+      Process.exit(pid, :kill)
+      assert_receive {:lost, :killed}
+    end
+
+    test "a dispatch still running past the timeout is killed and its slot released" do
+      test = self()
+      {:ok, clock} = Agent.start_link(fn -> @now end)
+      now = fn _unit -> Agent.get(clock, & &1) end
+
+      q = start(slots: 1, clock: now, dispatch_timeout_s: 60, dispatch: blocked(test))
+
+      TriageQueue.enqueue(
+        q,
+        item("a", "interactive", %{on_lost: fn reason -> send(test, {:lost, reason}) end})
+      )
+
+      TriageQueue.tick(q)
+      assert_receive {:running, "a", pid}
+      ref = Process.monitor(pid)
+
+      Agent.update(clock, &(&1 + 59))
+      assert %{in_flight: 1} = TriageQueue.tick(q)
+      refute_received {:lost, _}
+
+      Agent.update(clock, &(&1 + 1))
+      assert %{in_flight: 0, lost_total: 1} = TriageQueue.tick(q)
+      assert_receive {:DOWN, ^ref, _, _, :killed}
+      assert_receive {:lost, :timeout}
+    end
+  end
 end

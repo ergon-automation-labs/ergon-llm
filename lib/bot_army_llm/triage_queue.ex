@@ -25,6 +25,9 @@ defmodule BotArmyLlm.TriageQueue do
 
   @default_slots 2
   @default_tick_ms 5_000
+  # A dispatch still running after this long is taken to be wedged: its slot is released and the
+  # item's `on_lost` runs. Longer than any real generation, short enough that a wedge costs minutes.
+  @default_dispatch_timeout_s 900
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, __MODULE__)
@@ -90,6 +93,9 @@ defmodule BotArmyLlm.TriageQueue do
       claims: %{},
       slots: Keyword.get(opts, :slots, @default_slots),
       in_flight: 0,
+      running: %{},
+      dispatch_timeout_s: Keyword.get(opts, :dispatch_timeout_s, @default_dispatch_timeout_s),
+      lost_total: 0,
       dispatch: Keyword.get(opts, :dispatch, fn item -> item.work.() end),
       clock: Keyword.get(opts, :clock, &System.system_time/1),
       shed_bound: Keyword.get(opts, :shed_bound, 50),
@@ -162,12 +168,21 @@ defmodule BotArmyLlm.TriageQueue do
     {:reply, summary(state), state}
   end
 
+  # The dispatch process is monitored, so a slot is released however it ends: it returned, it
+  # crashed, or something killed it. A `:done` cast from an `after` block never ran when the
+  # process was killed, and the slot was then held until the node restarted.
   @impl true
-  def handle_cast({:done, _id}, state) do
-    {:noreply, %{state | in_flight: max(state.in_flight - 1, 0)}}
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    case Map.pop(state.running, ref) do
+      {nil, _running} ->
+        {:noreply, state}
+
+      {%{item: item}, running} ->
+        state = %{state | running: running, in_flight: max(state.in_flight - 1, 0)}
+        {:noreply, if(reason == :normal, do: state, else: lost(state, item, reason))}
+    end
   end
 
-  @impl true
   def handle_info(:tick, state) do
     state = evaluate(state)
     schedule(state.tick_ms)
@@ -233,6 +248,7 @@ defmodule BotArmyLlm.TriageQueue do
     now = state.clock.(:second)
     state = %{state | claims: prune_claims(state.claims, now)}
     state = expire_items(state, now)
+    state = reap_overdue(state, now)
 
     {kept, shed} = Triage.shed(state.items, now, shed_bound: state.shed_bound)
 
@@ -290,7 +306,6 @@ defmodule BotArmyLlm.TriageQueue do
   defp dispatch_free(state) do
     now = state.clock.(:second)
     free = max(state.slots - state.in_flight, 0)
-    me = self()
 
     {to_run, rest} =
       state.items
@@ -305,22 +320,61 @@ defmodule BotArmyLlm.TriageQueue do
         end
       end)
 
-    Enum.each(to_run, fn item ->
-      Task.start(fn ->
-        try do
-          state.dispatch.(item)
-        after
-          GenServer.cast(me, {:done, item.id})
-        end
+    running =
+      Enum.reduce(to_run, state.running, fn item, acc ->
+        {pid, ref} = spawn_monitor(fn -> state.dispatch.(item) end)
+        Map.put(acc, ref, %{item: item, pid: pid, started_at: now})
       end)
-    end)
 
     %{
       state
       | items: Enum.reverse(rest),
+        running: running,
         in_flight: state.in_flight + length(to_run),
         dispatched_total: state.dispatched_total + length(to_run)
     }
+  end
+
+  # A dispatch that has not returned within `dispatch_timeout_s` is wedged (a hung connection, a
+  # model that never answers). It is killed and its slot released, so one stuck call cannot hold the
+  # whole queue; the item's `on_lost` says so to whoever is waiting on it.
+  defp reap_overdue(%{dispatch_timeout_s: limit} = state, now)
+       when is_integer(limit) and limit > 0 do
+    {overdue, running} =
+      Enum.split_with(state.running, fn {_ref, %{started_at: at}} -> now - at >= limit end)
+
+    Enum.reduce(overdue, %{state | running: Map.new(running)}, fn {ref, %{item: item, pid: pid}},
+                                                                  acc ->
+      Process.demonitor(ref, [:flush])
+      Process.exit(pid, :kill)
+      acc = %{acc | in_flight: max(acc.in_flight - 1, 0)}
+      lost(acc, item, :timeout)
+    end)
+  end
+
+  defp reap_overdue(state, _now), do: state
+
+  defp lost(state, item, reason) do
+    Logger.error("[TriageQueue] dispatch of #{item.id} (#{item.lane}) lost: #{inspect(reason)}")
+
+    case Map.get(item, :on_lost) do
+      fun when is_function(fun, 1) ->
+        Task.start(fn ->
+          try do
+            fun.(reason)
+          rescue
+            error ->
+              Logger.error(
+                "[TriageQueue] on_lost for #{item.id} failed: #{Exception.message(error)}"
+              )
+          end
+        end)
+
+      _ ->
+        :ok
+    end
+
+    %{state | lost_total: state.lost_total + 1}
   end
 
   defp prune_claims(claims, now) do
@@ -356,6 +410,7 @@ defmodule BotArmyLlm.TriageQueue do
       slots: state.slots,
       shed_total: state.shed_total,
       expired_total: state.expired_total,
+      lost_total: state.lost_total,
       dispatched_total: state.dispatched_total,
       last_tick_at: state.last_tick_at,
       cloud_breakers:

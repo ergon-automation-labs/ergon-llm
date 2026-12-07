@@ -116,6 +116,29 @@ defmodule BotArmyLlm.TriageAdmissionFlowTest do
     assert_receive {:job_done, %{"answer" => "from the queue"}}, 1_000
   end
 
+  test "an item's on_lost runs when its dispatch is killed" do
+    server = queue(:flow_lost_q, 2)
+    test = self()
+
+    :ok =
+      TriageAdmission.admit(%{"request_id" => "x"}, "background",
+        id: "job-lost",
+        ack: false,
+        reply: fn _ -> :ok end,
+        compute: fn ->
+          send(test, {:running, self()})
+          Process.sleep(:infinity)
+        end,
+        on_lost: fn reason -> send(test, {:lost, reason}) end,
+        server: server
+      )
+
+    TriageQueue.tick(server)
+    assert_receive {:running, pid}, 1_000
+    Process.exit(pid, :kill)
+    assert_receive {:lost, :killed}, 1_000
+  end
+
   test "a request dispatched before the ack window is answered directly, with no queued reply" do
     server = queue(:flow_fast_q, 2)
     test = self()

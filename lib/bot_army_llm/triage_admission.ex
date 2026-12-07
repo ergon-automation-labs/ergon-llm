@@ -69,6 +69,7 @@ defmodule BotArmyLlm.TriageAdmission do
     work = fn -> run_work(id, reply, compute, server) end
     item = build_item(payload, lane, work) |> Map.put(:id, id)
     item = with_expiry(item, id, lane, reply, server, Keyword.get(opts, :expire_after_ms))
+    item = with_on_lost(item, Keyword.get(opts, :on_lost))
 
     :ok = TriageQueue.enqueue(server, item)
     # Only callers that said they can handle a queued reply get one. Async jobs pass
@@ -81,6 +82,11 @@ defmodule BotArmyLlm.TriageAdmission do
 
     :ok
   end
+
+  # What to do when the dispatch of this item dies or wedges. An async job's caller will only ever
+  # poll, so without this it would see `pending` forever.
+  defp with_on_lost(item, fun) when is_function(fun, 1), do: Map.put(item, :on_lost, fun)
+  defp with_on_lost(item, _), do: item
 
   @default_expire_ms 120_000
 

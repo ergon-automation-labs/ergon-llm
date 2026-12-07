@@ -1244,6 +1244,10 @@ defmodule BotArmyLlm.NATS.Consumer do
         BotArmyLlm.TriageAdmission.admit(payload, lane,
           id: job_id,
           ack: false,
+          on_lost: fn reason ->
+            JobStore.fail(job_id, "the request was lost before it finished: #{inspect(reason)}")
+            JobBell.ring(job_id, "failed")
+          end,
           reply: fn result ->
             JobStore.complete(job_id, result)
             JobBell.ring(job_id, "completed")

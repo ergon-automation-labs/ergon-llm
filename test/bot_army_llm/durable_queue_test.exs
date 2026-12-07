@@ -243,6 +243,8 @@ defmodule BotArmyLlm.DurableQueueTest do
 
   describe "the job record without a database" do
     test "every call degrades to :error and never raises" do
+      Application.put_env(:bot_army_llm, :durable_jobs_node, "air")
+      on_exit(fn -> Application.delete_env(:bot_army_llm, :durable_jobs_node) end)
       refute DurableJobs.available?()
       assert :error = DurableJobs.record("j", "llm.request.chat", "interactive", %{})
       assert :error = DurableJobs.finish("j", "completed")
@@ -251,6 +253,8 @@ defmodule BotArmyLlm.DurableQueueTest do
     end
 
     test "restore reports :error when the record cannot be read" do
+      Application.put_env(:bot_army_llm, :durable_jobs_node, "air")
+      on_exit(fn -> Application.delete_env(:bot_army_llm, :durable_jobs_node) end)
       assert :error = Consumer.restore_jobs()
     end
   end

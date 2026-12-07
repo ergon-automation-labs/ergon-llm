@@ -22,8 +22,26 @@ defmodule BotArmyLlm.DurableJobs do
   @callback available?() :: boolean()
   @callback insert(map()) :: :ok
   @callback close(String.t(), String.t()) :: :ok
-  @callback pending() :: [map()]
+  @callback pending(String.t()) :: [map()]
   @callback started(String.t()) :: :ok
+
+  @doc """
+  The name this node records jobs under and restores them by: `NODE_NAME` from the pillar. A job
+  belongs to the node that accepted it, because air and mini may share one database and a node
+  that restored the other's pending rows would run those jobs a second time. `nil` when the node
+  has no name, in which case jobs are recorded without an owner and nothing is restored.
+  """
+  @spec node_name() :: String.t() | nil
+  def node_name do
+    name =
+      Application.get_env(:bot_army_llm, :durable_jobs_node) ||
+        BotArmyLibraryRuntime.ConfigLoader.get("NODE_NAME", nil)
+
+    case name do
+      value when is_binary(value) and value not in ["", "unknown"] -> value
+      _ -> nil
+    end
+  end
 
   defp store, do: Application.get_env(:bot_army_llm, :durable_jobs_store, __MODULE__.EctoStore)
 
@@ -40,6 +58,7 @@ defmodule BotArmyLlm.DurableJobs do
         lane: lane,
         caller: wire_payload["_caller"],
         caller_bot: wire_payload["_caller_bot"],
+        node: node_name(),
         payload: wire_payload,
         state: "pending",
         enqueued_at: now()
@@ -53,12 +72,25 @@ defmodule BotArmyLlm.DurableJobs do
     guarded("finish #{job_id}", fn -> store().close(job_id, state) end)
   end
 
-  @doc "Every job still pending, oldest first. `:error` when the database cannot be read."
+  @doc """
+  This node's jobs that are still pending, oldest first. Another node's rows are never returned.
+  A node with no name restores nothing and says so. `:error` when the database cannot be read.
+  """
   @spec pending() :: {:ok, [map()]} | :error
   def pending do
-    case guarded("pending", fn -> {:ok, store().pending()} end) do
-      {:ok, jobs} -> {:ok, jobs}
-      _ -> :error
+    case node_name() do
+      nil ->
+        Logger.error(
+          "[DurableJobs] NODE_NAME is not set: not restoring any job, none are this node's"
+        )
+
+        {:ok, []}
+
+      node ->
+        case guarded("pending", fn -> {:ok, store().pending(node)} end) do
+          {:ok, jobs} -> {:ok, jobs}
+          _ -> :error
+        end
     end
   end
 

@@ -28,7 +28,7 @@ defmodule BotArmyLlm.DurableJobs.EctoStore do
   end
 
   @impl true
-  def pending, do: repo().all(pending_query())
+  def pending(node), do: repo().all(pending_query(node))
 
   @impl true
   def started(job_id) do
@@ -43,8 +43,12 @@ defmodule BotArmyLlm.DurableJobs.EctoStore do
     do: from(j in QueuedJob, where: j.job_id == ^job_id and j.state == "pending")
 
   @doc false
-  def pending_query,
-    do: from(j in QueuedJob, where: j.state == "pending", order_by: [asc: j.enqueued_at])
+  def pending_query(node) do
+    from(j in QueuedJob,
+      where: j.state == "pending" and j.node == ^node,
+      order_by: [asc: j.enqueued_at]
+    )
+  end
 
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 end

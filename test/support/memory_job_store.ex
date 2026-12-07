@@ -35,10 +35,10 @@ defmodule BotArmyLlm.Test.MemoryJobStore do
   end
 
   @impl true
-  def pending do
+  def pending(node) do
     @name
     |> Agent.get(&Map.values/1)
-    |> Enum.filter(&(&1.state == "pending"))
+    |> Enum.filter(&(&1.state == "pending" and Map.get(&1, :node) == node))
     |> Enum.sort_by(& &1.enqueued_at, DateTime)
   end
 

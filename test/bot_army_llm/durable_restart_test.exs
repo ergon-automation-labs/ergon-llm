@@ -13,8 +13,10 @@ defmodule BotArmyLlm.DurableRestartTest do
     {:ok, _} = MemoryJobStore.start()
     Application.put_env(:bot_army_llm, :durable_jobs_store, MemoryJobStore)
     Application.put_env(:bot_army_llm, :triage_enabled, true)
+    Application.put_env(:bot_army_llm, :durable_jobs_node, "air")
 
     on_exit(fn ->
+      Application.delete_env(:bot_army_llm, :durable_jobs_node)
       Application.delete_env(:bot_army_llm, :durable_jobs_store)
       Application.delete_env(:bot_army_llm, :triage_enabled)
       MemoryJobStore.stop()
@@ -189,6 +191,48 @@ defmodule BotArmyLlm.DurableRestartTest do
     assert %{state: "failed"} = MemoryJobStore.rows()["unopenable"]
   end
 
+  describe "a job belongs to the node that accepted it" do
+    test "the row is stamped with this node's name" do
+      queue(0)
+
+      reply =
+        Consumer.submit_chat_job(wire(), "llm.request.chat", runner(self()), durable: wire())
+
+      assert %{node: "air"} = MemoryJobStore.rows()[reply["job_id"]]
+    end
+
+    test "another node's pending rows are not restored, not run, and not touched" do
+      queue(2)
+      Application.put_env(:bot_army_llm, :durable_jobs_node, "mini")
+      DurableJobs.record("mini-job", "llm.request.chat", "interactive", wire())
+      Application.put_env(:bot_army_llm, :durable_jobs_node, "air")
+      DurableJobs.record("air-job", "llm.request.chat", "interactive", wire())
+
+      assert {:ok, %{restored: 1, failed: 0}} = Consumer.restore_jobs(runner(self()))
+      assert %{depth: 1} = TriageQueue.status()
+      assert %{state: "pending", attempts: 0} = MemoryJobStore.rows()["mini-job"]
+
+      Application.put_env(:bot_army_llm, :durable_jobs_node, "mini")
+      assert {:ok, [%{job_id: "mini-job"}]} = DurableJobs.pending()
+    end
+
+    test "a node with no name records its jobs unowned and restores nothing" do
+      queue(2)
+      Application.put_env(:bot_army_llm, :durable_jobs_node, "unknown")
+      DurableJobs.record("orphan", "llm.request.chat", "interactive", wire())
+      assert %{node: nil} = MemoryJobStore.rows()["orphan"]
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, []} = DurableJobs.pending()
+          assert {:ok, %{restored: 0, failed: 0}} = Consumer.restore_jobs(runner(self()))
+        end)
+
+      assert log =~ "NODE_NAME is not set"
+      assert %{depth: 0} = TriageQueue.status()
+    end
+  end
+
   test "cancelling a waiting job closes its record" do
     queue(0)
     reply = Consumer.submit_chat_job(wire(), "llm.request.chat", runner(self()), durable: wire())
@@ -222,10 +266,10 @@ defmodule BotArmyLlm.DurableRestartTest do
 
   describe "the Ecto store" do
     test "builds its two queries and implements the store behaviour" do
-      assert %Ecto.Query{wheres: [_]} = EctoStore.pending_query()
+      assert %Ecto.Query{wheres: [_]} = EctoStore.pending_query("air")
       assert %Ecto.Query{wheres: [_]} = EctoStore.close_query("j")
 
-      for {fun, arity} <- [available?: 0, insert: 1, close: 2, pending: 0, started: 1] do
+      for {fun, arity} <- [available?: 0, insert: 1, close: 2, pending: 1, started: 1] do
         assert function_exported?(EctoStore, fun, arity)
       end
     end

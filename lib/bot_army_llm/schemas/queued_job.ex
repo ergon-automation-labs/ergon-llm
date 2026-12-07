@@ -8,6 +8,7 @@ defmodule BotArmyLlm.Schemas.QueuedJob do
     field(:lane, :string)
     field(:caller, :string)
     field(:caller_bot, :string)
+    field(:node, :string)
     field(:payload, :map)
     field(:state, :string, default: "pending")
     field(:attempts, :integer, default: 0)

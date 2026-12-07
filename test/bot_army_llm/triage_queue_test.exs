@@ -130,6 +130,72 @@ defmodule BotArmyLlm.TriageQueueTest do
     assert TriageQueue.status(q).mode == :cloud
   end
 
+  describe "a pinned mode" do
+    test "pinning triage holds triage while every cloud breaker is closed, and says so" do
+      q = start(auto_mode: true, cloud_probe: fn -> [:closed, :closed] end)
+
+      assert :ok = TriageQueue.pin(q, :triage)
+
+      for _ <- 1..4, do: TriageQueue.tick(q)
+      status = TriageQueue.status(q)
+      assert status.mode == :triage
+      assert status.pin == :triage
+    end
+
+    test "pinning cloud holds cloud while every cloud breaker is open" do
+      q = start(auto_mode: true, cloud_probe: fn -> [:open, :open] end)
+
+      assert :ok = TriageQueue.pin(q, :cloud)
+
+      for _ <- 1..4, do: TriageQueue.tick(q)
+      assert TriageQueue.status(q).mode == :cloud
+    end
+
+    test "a pin takes effect at once, not on the next tick" do
+      q = start(auto_mode: true, cloud_probe: fn -> [:closed] end)
+
+      TriageQueue.pin(q, :triage)
+      assert TriageQueue.status(q).mode == :triage
+    end
+
+    test "auto clears the pin and the breakers decide again, after their usual two ticks" do
+      q = start(auto_mode: true, cloud_probe: fn -> [:closed] end)
+      TriageQueue.pin(q, :triage)
+
+      assert :ok = TriageQueue.pin(q, :auto)
+      assert TriageQueue.status(q).pin == nil
+
+      assert TriageQueue.tick(q).mode == :triage
+      assert TriageQueue.tick(q).mode == :cloud
+    end
+
+    test "a pinned triage queue holds cloud-only work" do
+      q = start(auto_mode: true, cloud_probe: fn -> [:closed] end)
+      TriageQueue.pin(q, :triage)
+      TriageQueue.enqueue(q, item("needs-cloud", "interactive", %{cloud_only: true}))
+
+      status = TriageQueue.tick(q)
+      assert status.waiting_for_cloud == 1
+      refute_received {:dispatched, "needs-cloud"}
+    end
+
+    test "a queue started with a pin holds it, and an unpinned one reports none" do
+      assert TriageQueue.status(
+               start(pin: :triage, auto_mode: true, cloud_probe: fn -> [:closed] end)
+             ).pin ==
+               :triage
+
+      assert TriageQueue.status(start()).pin == nil
+    end
+
+    test "an unknown mode is refused and changes nothing" do
+      q = start(auto_mode: true, cloud_probe: fn -> [:closed] end)
+
+      assert {:error, {:unknown_mode, :sideways}} = TriageQueue.pin(q, :sideways)
+      assert TriageQueue.status(q).pin == nil
+    end
+  end
+
   test "a claim is won once and is not released by the answer going out" do
     q = start()
     assert TriageQueue.claim(q, "r1", :dispatch)

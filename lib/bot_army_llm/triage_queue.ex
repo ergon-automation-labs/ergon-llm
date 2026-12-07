@@ -38,6 +38,18 @@ defmodule BotArmyLlm.TriageQueue do
   def set_mode(server \\ __MODULE__, mode) when mode in [:cloud, :triage],
     do: GenServer.call(server, {:set_mode, mode})
 
+  @doc """
+  Hold the queue in `:cloud` or `:triage` whatever the breakers say, or give the decision back
+  with `:auto`. A pin takes effect at once, and is kept in memory only: a restart returns to
+  the breakers (or to the `:pin` the queue was started with).
+  """
+  def pin(server \\ __MODULE__, mode)
+
+  def pin(server, mode) when mode in [:cloud, :triage, :auto],
+    do: GenServer.call(server, {:pin, mode})
+
+  def pin(_server, mode), do: {:error, {:unknown_mode, mode}}
+
   @doc "Run one evaluator pass now. Returns the status after the pass."
   def tick(server \\ __MODULE__), do: GenServer.call(server, :tick)
 
@@ -65,7 +77,8 @@ defmodule BotArmyLlm.TriageQueue do
 
     state = %{
       items: [],
-      mode: Keyword.get(opts, :mode, :cloud),
+      mode: Keyword.get(opts, :pin) || Keyword.get(opts, :mode, :cloud),
+      pin: Keyword.get(opts, :pin),
       auto_mode: Keyword.get(opts, :auto_mode, false),
       cloud_providers: providers,
       cloud_probe: Keyword.get(opts, :cloud_probe, fn -> Enum.map(providers, breaker) end),
@@ -91,7 +104,7 @@ defmodule BotArmyLlm.TriageQueue do
     # Start in the mode the breakers call for, not in the configured default. A restart with every
     # cloud breaker open must start in triage; it used to start in cloud and wait two ticks to find out.
     state =
-      if state.auto_mode,
+      if state.auto_mode and is_nil(state.pin),
         do: %{state | mode: Triage.cloud_mode(state.cloud_probe.())},
         else: state
 
@@ -119,6 +132,16 @@ defmodule BotArmyLlm.TriageQueue do
   def handle_call({:set_mode, mode}, _from, state) do
     Logger.info("[TriageQueue] mode -> #{mode}")
     {:reply, :ok, %{state | mode: mode}}
+  end
+
+  def handle_call({:pin, :auto}, _from, state) do
+    Logger.info("[TriageQueue] pin cleared: the breakers decide the mode again")
+    {:reply, :ok, %{state | pin: nil, flip_run: 0}}
+  end
+
+  def handle_call({:pin, mode}, _from, state) do
+    Logger.info("[TriageQueue] mode pinned to #{mode}")
+    {:reply, :ok, %{state | pin: mode, mode: mode, flip_run: 0}}
   end
 
   def handle_call(:tick, _from, state) do
@@ -182,6 +205,7 @@ defmodule BotArmyLlm.TriageQueue do
   # Automatic mode with hysteresis: the desired mode must hold for N consecutive
   # ticks before the queue flips, so a flapping provider cannot toggle it.
   defp auto_mode(%{auto_mode: false} = state), do: state
+  defp auto_mode(%{pin: pin} = state) when not is_nil(pin), do: state
 
   defp auto_mode(state) do
     desired = Triage.cloud_mode(state.cloud_probe.())
@@ -323,6 +347,7 @@ defmodule BotArmyLlm.TriageQueue do
 
     %{
       mode: state.mode,
+      pin: state.pin,
       depth: length(state.items),
       by_lane: by_lane,
       oldest_wait_s: oldest,

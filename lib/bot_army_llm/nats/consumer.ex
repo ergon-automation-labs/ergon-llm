@@ -141,6 +141,12 @@ defmodule BotArmyLlm.NATS.Consumer do
       description: "Triage queue: mode (cloud|triage), depth by lane, oldest wait, in flight"
     },
     %{
+      subject: "llm.triage.mode",
+      type: :request_reply,
+      description:
+        "Pin the triage queue to cloud or triage, or give it back to the breakers (mode: cloud|triage|auto). No mode reads"
+    },
+    %{
       subject: "llm.decide",
       type: :request_reply,
       description:
@@ -302,6 +308,7 @@ defmodule BotArmyLlm.NATS.Consumer do
     "llm.capacity.resume",
     "llm.job.status",
     "llm.triage.status",
+    "llm.triage.mode",
     "llm.decide",
     "conv.request.llm.>",
     "conv.mailbox.llm",
@@ -599,6 +606,10 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   defp handle_request_reply("llm.triage.status", message, reply_to) do
     publish_reply(reply_to, triage_status_response(message))
+  end
+
+  defp handle_request_reply("llm.triage.mode", message, reply_to) do
+    publish_reply(reply_to, triage_mode_response(message))
   end
 
   defp handle_request_reply("llm.army.opinion.vote", message, reply_to) do
@@ -928,6 +939,60 @@ defmodule BotArmyLlm.NATS.Consumer do
       end
 
     capacity_response("llm.triage.status.response", payload, message)
+  end
+
+  @triage_modes %{"cloud" => :cloud, "triage" => :triage, "auto" => :auto}
+
+  @doc """
+  The `llm.triage.mode` answer. `mode` is `cloud`, `triage` or `auto`: the first two pin the queue
+  there whatever the breakers say, `auto` hands the decision back. A request with no mode pins
+  nothing and reads the current mode and pin. Anything else is refused by name. `pin_fun` and
+  `status_fun` are injectable so the shape is assertable without a running queue.
+  """
+  @spec triage_mode_response(map(), (atom() -> :ok | {:error, term()}), (-> map() | nil)) :: map()
+  def triage_mode_response(
+        message,
+        pin_fun \\ &live_triage_pin/1,
+        status_fun \\ &live_triage_status/0
+      ) do
+    request = message["payload"] || message
+    request = if is_map(request), do: request, else: %{}
+    requested = Map.get(request, "mode")
+
+    payload =
+      cond do
+        status_fun.() == nil ->
+          %{"ok" => false, "running" => false, "error" => "the triage queue is not running"}
+
+        not Map.has_key?(request, "mode") ->
+          triage_mode_payload(status_fun.())
+
+        Map.has_key?(@triage_modes, requested) ->
+          case pin_fun.(Map.fetch!(@triage_modes, requested)) do
+            :ok -> triage_mode_payload(status_fun.())
+            {:error, reason} -> %{"ok" => false, "error" => inspect(reason)}
+          end
+
+        true ->
+          %{"ok" => false, "error" => "mode must be one of cloud, triage, auto"}
+      end
+
+    capacity_response("llm.triage.mode.response", payload, message)
+  end
+
+  defp triage_mode_payload(summary) do
+    %{
+      "ok" => true,
+      "running" => true,
+      "mode" => triage_value(summary.mode),
+      "pin" => triage_value(Map.get(summary, :pin))
+    }
+  end
+
+  defp live_triage_pin(mode) do
+    BotArmyLlm.TriageQueue.pin(mode)
+  catch
+    :exit, _ -> {:error, :queue_not_running}
   end
 
   defp live_triage_status do

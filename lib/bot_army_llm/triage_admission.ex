@@ -66,10 +66,12 @@ defmodule BotArmyLlm.TriageAdmission do
     ack_after = Keyword.get(opts, :ack_after_ms, ack_after_ms())
 
     id = Keyword.get(opts, :id) || request_id(payload)
-    work = fn -> run_work(id, reply, compute, server) end
+    finish = Keyword.get(opts, :finish, fn _state -> :ok end)
+    work = fn -> run_work(id, reply, compute, server, finish) end
     item = build_item(payload, lane, work) |> Map.put(:id, id)
     item = with_expiry(item, id, lane, reply, server, Keyword.get(opts, :expire_after_ms))
     item = with_on_lost(item, Keyword.get(opts, :on_lost))
+    item = with_callback(item, :on_wait, Keyword.get(opts, :on_wait), 1)
 
     :ok = TriageQueue.enqueue(server, item)
     # Only callers that said they can handle a queued reply get one. Async jobs pass
@@ -85,8 +87,12 @@ defmodule BotArmyLlm.TriageAdmission do
 
   # What to do when the dispatch of this item dies or wedges. An async job's caller will only ever
   # poll, so without this it would see `pending` forever.
-  defp with_on_lost(item, fun) when is_function(fun, 1), do: Map.put(item, :on_lost, fun)
-  defp with_on_lost(item, _), do: item
+  defp with_on_lost(item, fun), do: with_callback(item, :on_lost, fun, 1)
+
+  defp with_callback(item, key, fun, arity) when is_function(fun, arity),
+    do: Map.put(item, key, fun)
+
+  defp with_callback(item, _key, _fun, _arity), do: item
 
   @default_expire_ms 120_000
 
@@ -153,6 +159,7 @@ defmodule BotArmyLlm.TriageAdmission do
     %{
       id: request_id(payload),
       lane: lane,
+      caller: Map.get(payload, "_caller"),
       sender: Map.get(@senders, Map.get(payload, "sender"), :system),
       est_tokens: div(byte_size(Jason.encode!(payload)), 4),
       local_only: Map.get(payload, "model_type") == "uncensored",
@@ -178,26 +185,30 @@ defmodule BotArmyLlm.TriageAdmission do
     }
   end
 
-  defp run_work(id, reply, compute, server) do
+  defp run_work(id, reply, compute, server, finish) do
     try do
       if TriageQueue.claim(server, id, :dispatch) do
         reply.(compute.())
+        finish.("completed")
       else
         # The caller already has a queued reply; the answer goes to the job store.
         result = compute.()
         JobStore.complete(id, result)
         JobBell.ring(id, "completed")
+        finish.("completed")
       end
     rescue
       error ->
         Logger.error("[TriageAdmission] request #{id} failed: #{Exception.message(error)}")
         JobStore.fail(id, Exception.message(error))
         JobBell.ring(id, "failed")
+        finish.("failed")
     catch
       kind, reason ->
         Logger.error("[TriageAdmission] request #{id} crashed (#{kind}): #{inspect(reason)}")
         JobStore.fail(id, "#{kind}: #{inspect(reason)}")
         JobBell.ring(id, "failed")
+        finish.("failed")
     end
   end
 

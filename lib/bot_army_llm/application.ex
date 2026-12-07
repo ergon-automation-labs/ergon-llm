@@ -146,7 +146,9 @@ defmodule BotArmyLlm.Application do
              mode: Application.get_env(:bot_army_llm, :triage_mode, :cloud),
              auto_mode: true,
              kick: true
-           ]}
+           ]},
+          # After the queue: puts back the async jobs that were waiting when the bot last stopped.
+          BotArmyLlm.JobRestorer
         ]
     else
       if @env != :test, do: Logger.info("[TriageQueue] disabled (TRIAGE_ENABLED is not true)")

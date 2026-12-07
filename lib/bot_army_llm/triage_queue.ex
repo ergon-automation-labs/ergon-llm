@@ -28,6 +28,9 @@ defmodule BotArmyLlm.TriageQueue do
   # A dispatch still running after this long is taken to be wedged: its slot is released and the
   # item's `on_lost` runs. Longer than any real generation, short enough that a wedge costs minutes.
   @default_dispatch_timeout_s 900
+  # How often a waiting item is told it has not been forgotten (its `on_wait`).
+  @default_heartbeat_s 60
+  @by_caller_shown 10
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, __MODULE__)
@@ -52,6 +55,12 @@ defmodule BotArmyLlm.TriageQueue do
     do: GenServer.call(server, {:pin, mode})
 
   def pin(_server, mode), do: {:error, {:unknown_mode, mode}}
+
+  @doc """
+  Takes a waiting item out of the queue. `:ok` when it was waiting; `{:error, :not_waiting}` when it
+  is running or finished, which this cannot stop.
+  """
+  def cancel(server \\ __MODULE__, id), do: GenServer.call(server, {:cancel, id})
 
   @doc "Run one evaluator pass now. Returns the status after the pass."
   def tick(server \\ __MODULE__), do: GenServer.call(server, :tick)
@@ -96,6 +105,8 @@ defmodule BotArmyLlm.TriageQueue do
       running: %{},
       dispatch_timeout_s: Keyword.get(opts, :dispatch_timeout_s, @default_dispatch_timeout_s),
       lost_total: 0,
+      heartbeat_s: Keyword.get(opts, :heartbeat_s, @default_heartbeat_s),
+      last_heartbeat_at: nil,
       dispatch: Keyword.get(opts, :dispatch, fn item -> item.work.() end),
       clock: Keyword.get(opts, :clock, &System.system_time/1),
       shed_bound: Keyword.get(opts, :shed_bound, 50),
@@ -148,6 +159,13 @@ defmodule BotArmyLlm.TriageQueue do
   def handle_call({:pin, mode}, _from, state) do
     Logger.info("[TriageQueue] mode pinned to #{mode}")
     {:reply, :ok, %{state | pin: mode, mode: mode, flip_run: 0}}
+  end
+
+  def handle_call({:cancel, id}, _from, state) do
+    case Enum.split_with(state.items, &(&1.id == id)) do
+      {[], _rest} -> {:reply, {:error, :not_waiting}, state}
+      {_gone, rest} -> {:reply, :ok, %{state | items: rest}}
+    end
   end
 
   def handle_call(:tick, _from, state) do
@@ -258,8 +276,61 @@ defmodule BotArmyLlm.TriageQueue do
 
     state = %{state | items: kept, shed_total: state.shed_total + length(shed)}
     state = dispatch_free(state)
+    state = heartbeat(state, now)
     %{state | last_tick_at: now}
   end
+
+  # Every `heartbeat_s`, each waiting item that has an `on_wait` is told where it stands: its place
+  # in line, the depth, how long it has waited. For an async job that is what a poller of
+  # `llm.job.status` reads, so a long wait reads as "still held, #212 of 4,570" and not as silence.
+  # The calls run in one task, so a slow callback never holds up the tick.
+  defp heartbeat(%{heartbeat_s: every} = state, now) when is_integer(every) and every > 0 do
+    last = state.last_heartbeat_at
+
+    if is_nil(last) or now - last >= every do
+      depth = length(state.items)
+
+      waiting =
+        state.items
+        |> Triage.rank(now)
+        |> Enum.with_index(1)
+        |> Enum.flat_map(fn {{item, _score, _reasons}, position} ->
+          case Map.get(item, :on_wait) do
+            fun when is_function(fun, 1) ->
+              [
+                {fun,
+                 %{
+                   position: position,
+                   depth: depth,
+                   lane: item.lane,
+                   waited_s: now - item.enqueued_at
+                 }}
+              ]
+
+            _ ->
+              []
+          end
+        end)
+
+      if waiting != [] do
+        Task.start(fn ->
+          Enum.each(waiting, fn {fun, info} ->
+            try do
+              fun.(info)
+            rescue
+              error -> Logger.error("[TriageQueue] on_wait failed: #{Exception.message(error)}")
+            end
+          end)
+        end)
+      end
+
+      %{state | last_heartbeat_at: now}
+    else
+      state
+    end
+  end
+
+  defp heartbeat(state, _now), do: state
 
   # `expire_after_s` is relative to the queue's own clock, so there is one clock in the system.
   defp with_expiry(%{expire_after_s: s} = item) when is_integer(s) and s > 0 do
@@ -396,6 +467,13 @@ defmodule BotArmyLlm.TriageQueue do
         items -> now - Enum.min(Enum.map(items, & &1.enqueued_at))
       end
 
+    by_caller =
+      state.items
+      |> Enum.frequencies_by(&(Map.get(&1, :caller) || "unknown"))
+      |> Enum.sort_by(fn {caller, n} -> {-n, caller} end)
+      |> Enum.take(@by_caller_shown)
+      |> Map.new()
+
     waiting_for_cloud =
       Enum.count(state.items, &(Triage.route(&1, state.mode) == :waiting_for_cloud))
 
@@ -404,6 +482,7 @@ defmodule BotArmyLlm.TriageQueue do
       pin: state.pin,
       depth: length(state.items),
       by_lane: by_lane,
+      by_caller: by_caller,
       oldest_wait_s: oldest,
       waiting_for_cloud: waiting_for_cloud,
       in_flight: state.in_flight,

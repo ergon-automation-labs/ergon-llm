@@ -122,7 +122,7 @@ defmodule BotArmyLlm.AsyncChatJobTest do
       fresh = JobStore.create(UUID.uuid4())
       stale = JobStore.create(UUID.uuid4())
       # Age the stale job past a zero-length ttl while leaving the fresh one alone.
-      :ets.insert(:llm_job_store, {stale, %{elem(JobStore.get(stale), 1) | inserted_at: 0}})
+      :ets.insert(:llm_job_store, {stale, %{elem(JobStore.get(stale), 1) | updated_at: 0}})
 
       assert JobStore.sweep(1) >= 1
       assert {:error, :not_found} = JobStore.get(stale)

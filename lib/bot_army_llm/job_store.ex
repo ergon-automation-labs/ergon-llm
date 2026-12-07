@@ -68,6 +68,25 @@ defmodule BotArmyLlm.JobStore do
   @spec fail(String.t(), term()) :: :ok
   def fail(job_id, error), do: update(job_id, :failed, nil, describe_error(error))
 
+  @doc """
+  Says a pending job is still held: merges `queue` (position, depth, waited, lane) into its meta
+  and counts as an update, so the sweep leaves it alone. A job that is no longer pending is not
+  touched, and an unknown job is ignored.
+  """
+  @spec touch(String.t(), map()) :: :ok
+  def touch(job_id, queue) when is_binary(job_id) and is_map(queue) do
+    case safe_lookup(job_id) do
+      [{^job_id, %{status: :pending} = entry}] ->
+        now = System.system_time(:millisecond)
+        meta = Map.put(entry.meta, :queue, Map.put(queue, :heartbeat_at, now))
+        :ets.insert(@table, {job_id, %{entry | meta: meta, updated_at: now}})
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
   @doc "Reads a job. `{:error, :not_found}` means unknown or already swept."
   @spec get(String.t()) :: {:ok, map()} | {:error, :not_found}
   def get(job_id) when is_binary(job_id) do
@@ -79,7 +98,13 @@ defmodule BotArmyLlm.JobStore do
 
   def get(_other), do: {:error, :not_found}
 
-  @doc "Drops jobs older than the TTL. Returns the number removed."
+  @doc """
+  Drops jobs whose last update is older than the TTL. Returns the number removed.
+
+  By last update, not by creation: a job that waits in the queue for hours is kept alive by its
+  heartbeats (`touch/2`), where sweeping by creation dropped it an hour in and its caller was
+  told `job_not_found` about a request the queue still held.
+  """
   @spec sweep(non_neg_integer()) :: non_neg_integer()
   def sweep(ttl_ms \\ @ttl_ms) do
     cutoff = System.system_time(:millisecond) - ttl_ms
@@ -87,7 +112,7 @@ defmodule BotArmyLlm.JobStore do
     expired =
       :ets.foldl(
         fn {_id, entry}, acc ->
-          if entry.inserted_at < cutoff, do: [entry.job_id | acc], else: acc
+          if entry.updated_at < cutoff, do: [entry.job_id | acc], else: acc
         end,
         [],
         @table

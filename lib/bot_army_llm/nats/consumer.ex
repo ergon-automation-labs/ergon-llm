@@ -136,6 +136,11 @@ defmodule BotArmyLlm.NATS.Consumer do
       description: "Poll a backgrounded (async) chat job by job_id"
     },
     %{
+      subject: "llm.job.cancel",
+      type: :request_reply,
+      description: "Cancel a queued async job by job_id (a job already running cannot be stopped)"
+    },
+    %{
       subject: "llm.triage.status",
       type: :request_reply,
       description: "Triage queue: mode (cloud|triage), depth by lane, oldest wait, in flight"
@@ -307,6 +312,7 @@ defmodule BotArmyLlm.NATS.Consumer do
     "llm.capacity.pause",
     "llm.capacity.resume",
     "llm.job.status",
+    "llm.job.cancel",
     "llm.triage.status",
     "llm.triage.mode",
     "llm.decide",
@@ -597,6 +603,10 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   defp handle_request_reply("llm.job.status", message, reply_to) do
     publish_reply(reply_to, job_status_response(message))
+  end
+
+  defp handle_request_reply("llm.job.cancel", message, reply_to) do
+    publish_reply(reply_to, job_cancel_response(message))
   end
 
   # A decision can take a model load, so it answers off the consumer's process.
@@ -1080,16 +1090,20 @@ defmodule BotArmyLlm.NATS.Consumer do
     # duplicates its fields top-level; nesting correctly must not be a penalty.
     payload = stamped_chat_payload(message, subject)
 
+    wire = payload
+
     case prepare_chat(payload) do
-      {:ok, payload, runner} -> dispatch_chat(payload, runner, subject, reply_to)
+      {:ok, payload, runner} -> dispatch_chat(payload, runner, subject, reply_to, wire)
       {:refuse, reply} -> publish_reply(reply_to, reply)
     end
   end
 
-  defp dispatch_chat(payload, runner, subject, reply_to) do
+  # `wire` is the request as it arrived, which a sealed request still carries as ciphertext. It is
+  # what is recorded for a restart, so the plain text of a sealed request is never written down.
+  defp dispatch_chat(payload, runner, subject, reply_to, wire) do
     cond do
       async_requested?(payload) ->
-        publish_reply(reply_to, submit_chat_job(payload, subject, runner))
+        publish_reply(reply_to, submit_chat_job(payload, subject, runner, durable: wire))
 
       BotArmyLlm.TriageAdmission.enabled?() ->
         lane = lane_for_chat_subject(subject, payload)
@@ -1221,12 +1235,13 @@ defmodule BotArmyLlm.NATS.Consumer do
   `runner` is the work itself, injectable so tests can exercise the job
   lifecycle without a provider round trip.
   """
-  @spec submit_chat_job(map(), String.t(), (map(), String.t() -> map())) :: map()
-  def submit_chat_job(payload, subject, runner \\ &run_chat/2) do
-    job_id = UUID.uuid4()
+  @spec submit_chat_job(map(), String.t(), (map(), String.t() -> map()), keyword()) :: map()
+  def submit_chat_job(payload, subject, runner \\ &run_chat/2, opts \\ []) do
+    job_id = Keyword.get(opts, :job_id) || UUID.uuid4()
     request_id = Map.get(payload, "request_id", UUID.uuid4())
     response_type = Map.get(payload, "request_type", "chat")
     lane = lane_for_chat_subject(subject, payload)
+    durable = Keyword.get(opts, :durable)
 
     JobStore.create(job_id, %{
       subject: subject,
@@ -1238,22 +1253,13 @@ defmodule BotArmyLlm.NATS.Consumer do
     announce_local_wait(job_id, payload)
 
     if BotArmyLlm.TriageAdmission.enabled?() do
-      # Async jobs share the triage queue with sync requests: same lanes, same ranking,
-      # same mode. The job id is the queue item id, and the answer lands in the job store.
-      :ok =
-        BotArmyLlm.TriageAdmission.admit(payload, lane,
-          id: job_id,
-          ack: false,
-          on_lost: fn reason ->
-            JobStore.fail(job_id, "the request was lost before it finished: #{inspect(reason)}")
-            JobBell.ring(job_id, "failed")
-          end,
-          reply: fn result ->
-            JobStore.complete(job_id, result)
-            JobBell.ring(job_id, "completed")
-          end,
-          compute: fn -> runner.(payload, subject) end
-        )
+      # A restart forgets the queue, so the job is written down before the caller is told it was
+      # accepted. A restored job is already on record.
+      if durable && !Keyword.get(opts, :restored, false) do
+        BotArmyLlm.DurableJobs.record(job_id, subject, lane, durable)
+      end
+
+      admit_job(job_id, payload, subject, lane, runner, durable)
     else
       spawn(fn -> run_job(job_id, payload, subject, runner) end)
     end
@@ -1266,6 +1272,85 @@ defmodule BotArmyLlm.NATS.Consumer do
       "status" => "accepted",
       "poll_subject" => "llm.job.status"
     }
+  end
+
+  # Async jobs share the triage queue with sync requests: same lanes, same ranking, same mode. The
+  # job id is the queue item id, and the answer lands in the job store.
+  defp admit_job(job_id, payload, subject, lane, runner, durable) do
+    settle = fn state -> if durable, do: BotArmyLlm.DurableJobs.finish(job_id, state) end
+
+    :ok =
+      BotArmyLlm.TriageAdmission.admit(payload, lane,
+        id: job_id,
+        ack: false,
+        finish: settle,
+        on_wait: fn info -> JobStore.touch(job_id, info) end,
+        on_lost: fn reason ->
+          JobStore.fail(job_id, "the request was lost before it finished: #{inspect(reason)}")
+          JobBell.ring(job_id, "failed")
+          settle.("failed")
+        end,
+        reply: fn result ->
+          JobStore.complete(job_id, result)
+          JobBell.ring(job_id, "completed")
+        end,
+        compute: fn ->
+          if durable, do: BotArmyLlm.DurableJobs.mark_started(job_id)
+          runner.(payload, subject)
+        end
+      )
+  end
+
+  @max_restore_attempts 5
+
+  @doc """
+  Puts every job recorded as pending back in the queue, oldest first. Run once when the bot starts.
+
+  A job is opened again from its recorded wire form (a sealed one is still ciphertext there). A job
+  that no longer opens is closed as failed, and one that has started `#{@max_restore_attempts}`
+  times without ever finishing is closed too, so a request that crashes the bot cannot keep it
+  restarting. Waiting through a restart does not count. Nothing is dropped for age: a job waits until it runs, fails or is cancelled.
+  Returns `{:ok, %{restored: n, failed: n}}`, or `:error` when the database cannot be read yet.
+  """
+  @spec restore_jobs((map(), String.t() -> map())) ::
+          {:ok, %{restored: non_neg_integer(), failed: non_neg_integer()}} | :error
+  def restore_jobs(run \\ &run_chat/2) do
+    with {:ok, jobs} <- BotArmyLlm.DurableJobs.pending() do
+      {:ok,
+       Enum.reduce(jobs, %{restored: 0, failed: 0}, fn job, acc ->
+         case restore_job(job, run) do
+           :ok -> %{acc | restored: acc.restored + 1}
+           :failed -> %{acc | failed: acc.failed + 1}
+         end
+       end)}
+    end
+  end
+
+  defp restore_job(%{attempts: attempts} = job, _run) when attempts >= @max_restore_attempts do
+    Logger.error(
+      "[Restore] job #{job.job_id} started #{attempts} times and never finished, closing it"
+    )
+
+    BotArmyLlm.DurableJobs.finish(job.job_id, "failed")
+    :failed
+  end
+
+  defp restore_job(job, run) do
+    case prepare_chat(job.payload, run) do
+      {:ok, payload, runner} ->
+        submit_chat_job(payload, job.subject, runner,
+          job_id: job.job_id,
+          durable: job.payload,
+          restored: true
+        )
+
+        :ok
+
+      {:refuse, _reply} ->
+        Logger.error("[Restore] job #{job.job_id} no longer opens, closing it")
+        BotArmyLlm.DurableJobs.finish(job.job_id, "failed")
+        :failed
+    end
   end
 
   # A local-only job has no cloud fallback — `provider_chain(:uncensored)` is
@@ -1330,8 +1415,71 @@ defmodule BotArmyLlm.NATS.Consumer do
               "timestamp" =>
                 DateTime.from_unix!(job.updated_at, :millisecond) |> DateTime.to_iso8601()
             }
+            |> put_queue_progress(job)
         end
     end
+  end
+
+  # A pending job that is waiting in the queue says so: where it stands, how long it has waited,
+  # and when it was last confirmed held. A poller can then tell a long wait from a lost request,
+  # and `retry_after_ms` grows with the line so a deep queue is not polled every few seconds.
+  defp put_queue_progress(reply, %{status: :pending, meta: %{queue: queue}}) do
+    reply
+    |> Map.put("queue", %{
+      "position" => queue.position,
+      "depth" => queue.depth,
+      "lane" => queue.lane,
+      "waited_s" => queue.waited_s,
+      "last_heartbeat_at" =>
+        DateTime.from_unix!(queue.heartbeat_at, :millisecond) |> DateTime.to_iso8601()
+    })
+    |> Map.put("retry_after_ms", queue.position |> Kernel.*(4_000) |> max(30_000) |> min(600_000))
+    |> Map.put(
+      "message",
+      "Still queued, #{queue.position} of #{queue.depth} in the #{queue.lane} lane, " <>
+        "waiting #{div(queue.waited_s, 60)} min. Your request has not been forgotten."
+    )
+  end
+
+  defp put_queue_progress(reply, _job), do: reply
+
+  @doc """
+  The `llm.job.cancel` answer: takes a job that is still waiting out of the queue and closes it.
+  A job that is already running cannot be stopped, and an unknown one is reported as such.
+  """
+  @spec job_cancel_response(map(), module()) :: map()
+  def job_cancel_response(message, queue \\ BotArmyLlm.TriageQueue) do
+    case job_id_from(message) do
+      nil ->
+        %{"ok" => false, "error" => "missing_job_id"}
+
+      job_id ->
+        case safe_cancel(queue, job_id) do
+          :ok ->
+            JobStore.fail(job_id, "cancelled")
+            JobBell.ring(job_id, "failed")
+            BotArmyLlm.DurableJobs.finish(job_id, "cancelled")
+            %{"ok" => true, "job_id" => job_id, "status" => "cancelled"}
+
+          {:error, :not_waiting} ->
+            %{
+              "ok" => false,
+              "job_id" => job_id,
+              "error" => "not_waiting",
+              "message" =>
+                "The job is not waiting in the queue: it is running, finished, or unknown."
+            }
+
+          {:error, :queue_not_running} ->
+            %{"ok" => false, "job_id" => job_id, "error" => "the triage queue is not running"}
+        end
+    end
+  end
+
+  defp safe_cancel(queue, job_id) do
+    BotArmyLlm.TriageQueue.cancel(queue, job_id)
+  catch
+    :exit, _ -> {:error, :queue_not_running}
   end
 
   defp job_id_from(message) do

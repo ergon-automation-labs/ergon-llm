@@ -131,6 +131,23 @@ defmodule BotArmyLlm.NATS.Consumer do
       description: "Resume local inference immediately"
     },
     %{
+      subject: "llm.node.reserve",
+      type: :request_reply,
+      description:
+        "Hold a node's GPU for one model (node, model, ttl, reason) so it is not evicted; " <>
+          "routing skips a reserved node and an oversized model is refused for it"
+    },
+    %{
+      subject: "llm.node.release",
+      type: :request_reply,
+      description: "Lift a node reservation immediately"
+    },
+    %{
+      subject: "llm.node.status",
+      type: :request_reply,
+      description: "Node reservations, eviction events, and which nodes answer and are held"
+    },
+    %{
       subject: "llm.job.status",
       type: :request_reply,
       description: "Poll a backgrounded (async) chat job by job_id"
@@ -311,6 +328,9 @@ defmodule BotArmyLlm.NATS.Consumer do
     "llm.capacity.status",
     "llm.capacity.pause",
     "llm.capacity.resume",
+    "llm.node.reserve",
+    "llm.node.release",
+    "llm.node.status",
     "llm.job.status",
     "llm.job.cancel",
     "llm.triage.status",
@@ -600,6 +620,15 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   defp handle_request_reply("llm.capacity.resume", message, reply_to),
     do: handle_capacity_resume(message, reply_to)
+
+  defp handle_request_reply("llm.node.reserve", message, reply_to),
+    do: handle_node_reserve(message, reply_to)
+
+  defp handle_request_reply("llm.node.release", message, reply_to),
+    do: handle_node_release(message, reply_to)
+
+  defp handle_request_reply("llm.node.status", message, reply_to),
+    do: handle_node_status(message, reply_to)
 
   defp handle_request_reply("llm.job.status", message, reply_to) do
     publish_reply(reply_to, job_status_response(message))
@@ -1068,6 +1097,157 @@ defmodule BotArmyLlm.NATS.Consumer do
           )
         )
     end
+  end
+
+  # A lease on a node's GPU, so a big model can be expected to still be there.
+  # See `BotArmyLlm.NodeReservation` for what a lease can and cannot stop.
+  defp handle_node_reserve(message, reply_to) do
+    payload = message["payload"] || message
+
+    case reserve_args(payload) do
+      {:ok, node, opts} ->
+        case BotArmyLlm.NodeReservation.reserve(node, opts) do
+          {:ok, lease} ->
+            publish_reply(
+              reply_to,
+              capacity_response(
+                "llm.node.reserve.response",
+                %{"ok" => true, "reservation" => lease},
+                message
+              )
+            )
+
+          {:error, sentence} ->
+            node_refusal(reply_to, "llm.node.reserve.response", sentence, message)
+        end
+
+      {:error, sentence} ->
+        node_refusal(reply_to, "llm.node.reserve.response", sentence, message)
+    end
+  end
+
+  defp handle_node_release(message, reply_to) do
+    payload = message["payload"] || message
+
+    case payload["node"] do
+      node when is_binary(node) and node != "" ->
+        case BotArmyLlm.NodeReservation.release(String.trim(node)) do
+          {:ok, released} ->
+            publish_reply(
+              reply_to,
+              capacity_response(
+                "llm.node.release.response",
+                Map.merge(node_status_payload(), %{"ok" => true, "released" => released}),
+                message
+              )
+            )
+
+          {:error, sentence} ->
+            node_refusal(reply_to, "llm.node.release.response", sentence, message)
+        end
+
+      _ ->
+        node_refusal(
+          reply_to,
+          "llm.node.release.response",
+          "a release needs a node name, for example {\"node\": \"mini\"}",
+          message
+        )
+    end
+  end
+
+  defp handle_node_status(message, reply_to) do
+    publish_reply(
+      reply_to,
+      capacity_response(
+        "llm.node.status.response",
+        Map.merge(node_status_payload(), %{"ok" => true}),
+        message
+      )
+    )
+  end
+
+  defp node_status_payload do
+    BotArmyLlm.NodeReservation.status()
+    |> Map.merge(%{"nodes" => reservation_nodes()})
+  end
+
+  # The names a caller may reserve, and whether they answer right now: a lease on
+  # a node nobody can reach is a reservation of nothing.
+  defp reservation_nodes do
+    health_checker_module().node_status()
+    |> Enum.map(fn node ->
+      %{
+        "name" => to_string(node.name),
+        "healthy" => node.healthy,
+        "reserved" => MapSet.member?(reserved_nodes(), to_string(node.name))
+      }
+    end)
+  rescue
+    _error -> []
+  catch
+    _kind, _reason -> []
+  end
+
+  defp node_refusal(reply_to, event, sentence, message) do
+    publish_reply(
+      reply_to,
+      capacity_response(event, %{"ok" => false, "error" => sentence}, message)
+    )
+  end
+
+  defp reserve_args(payload) do
+    with {:ok, node} <- required_field(payload, "node"),
+         {:ok, model} <- required_field(payload, "model"),
+         {:ok, ttl} <- ttl_field(payload["ttl_ms"] || payload["ttl"]) do
+      opts =
+        [model: model, reason: payload["reason"], by: payload["by"]]
+        |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+
+      opts = if is_integer(ttl), do: [{:ttl_ms, ttl} | opts], else: opts
+
+      case payload["max_model_gib"] do
+        gib when is_number(gib) -> {:ok, node, [{:max_model_gib, gib} | opts]}
+        _ -> {:ok, node, opts}
+      end
+    end
+  end
+
+  defp required_field(payload, key) do
+    case payload[key] do
+      value when is_binary(value) ->
+        case String.trim(value) do
+          "" -> {:error, "\"#{key}\" is blank"}
+          trimmed -> {:ok, trimmed}
+        end
+
+      nil ->
+        {:error, "a reservation needs a \"#{key}\""}
+
+      other ->
+        {:error, "\"#{key}\" must be text, got #{inspect(other)}"}
+    end
+  end
+
+  # "45m" is what a person types; 2700000 is what a lease stores. An unreadable
+  # duration is a sentence, never a silent default: a lease the caller believed was
+  # an hour long and was actually 45 minutes is worse than a refusal.
+  @ttl_units %{"ms" => 1, "s" => 1_000, "m" => 60_000, "h" => 3_600_000}
+
+  defp ttl_field(nil), do: {:ok, nil}
+
+  defp ttl_field(value) when is_integer(value) and value > 0, do: {:ok, value}
+
+  defp ttl_field(value) when is_binary(value) do
+    case Regex.run(~r/^\s*(\d+)\s*(ms|s|m|h)?\s*$/, value) do
+      [_, number, unit] -> {:ok, String.to_integer(number) * Map.get(@ttl_units, unit, 60_000)}
+      [_, number] -> {:ok, String.to_integer(number) * 60_000}
+      _ -> {:error, "unreadable ttl #{inspect(value)}; try 45m, 2h, or ttl_ms: 2700000"}
+    end
+  end
+
+  defp ttl_field(value) do
+    {:error, "unreadable ttl #{inspect(value)}; try 45m, 2h, or ttl_ms: 2700000"}
   end
 
   defp capacity_response(event, payload, message) do
@@ -1777,11 +1957,26 @@ defmodule BotArmyLlm.NATS.Consumer do
     end
   end
 
+  # A node held by a reservation is not offered to the rotation. It is healthy
+  # and reachable — it is busy holding a 21 GiB model for someone who is timing
+  # their work against it, and a second model loaded beside it costs a reload
+  # nobody can see (measured 2026-12-09: a 48s goal became 815s).
+  @doc "Names dropped from rotation because a reservation holds them."
+  def reserved_nodes do
+    BotArmyLlm.NodeReservation.reserved_names() |> MapSet.new(&to_string/1)
+  rescue
+    _error -> MapSet.new()
+  catch
+    _kind, _reason -> MapSet.new()
+  end
+
   # A failed health read is an empty rotation, never a guess — the same rule as
   # everywhere else in this fleet: an unreadable value is absent, not a default.
   defp eligible_nodes do
+    reserved = reserved_nodes()
+
     health_checker_module().node_status()
-    |> Enum.filter(& &1.healthy)
+    |> Enum.filter(&(&1.healthy and not MapSet.member?(reserved, to_string(&1.name))))
     |> Enum.map(& &1.name)
   rescue
     _error -> []

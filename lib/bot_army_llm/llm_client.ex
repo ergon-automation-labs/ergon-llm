@@ -715,8 +715,14 @@ defmodule BotArmyLlm.LlmClient do
          {:ok, {node, url}} <-
            BotArmyLlm.LocalOllama.first_usable(candidate_nodes(resolved), fn node ->
              case best_ollama_node_for(:light, Keyword.put(opts, :ollama_node, node)) do
-               {:ok, {url, _default_model}} -> {:ok, {node, url}}
-               {:error, _reason} = refused -> refused
+               {:ok, {url, _default_model}} ->
+                 case reservation_refusal(node, url, resolved.model) do
+                   nil -> {:ok, {node, url}}
+                   sentence -> {:error, {:node_reserved, sentence}}
+                 end
+
+               {:error, _reason} = refused ->
+                 refused
              end
            end) do
       Logger.info(
@@ -730,6 +736,24 @@ defmodule BotArmyLlm.LlmClient do
       {:error, reason} -> {:error, {:ollama_unavailable, reason}}
     end
   end
+
+  # A node held by a reservation still serves models that fit beside the big one;
+  # an oversized model is refused with the lease's own words, because admitting it
+  # silently costs the holder a reload (measured: a 48-second goal took 815).
+  defp reservation_refusal(node, url, model) when is_binary(model) do
+    name = node || BotArmyLlm.OllamaHealthChecker.owner_of_url(url)
+
+    case name && BotArmyLlm.NodeReservation.permit?(to_string(name), model) do
+      {:error, sentence} -> sentence
+      _ -> nil
+    end
+  rescue
+    _error -> nil
+  catch
+    _kind, _reason -> nil
+  end
+
+  defp reservation_refusal(_node, _url, _model), do: nil
 
   # A multi-node model is spread across its healthy nodes; a single-node one is that node (nil =
   # the best local node, as before).

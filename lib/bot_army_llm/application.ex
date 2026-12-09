@@ -83,6 +83,12 @@ defmodule BotArmyLlm.Application do
         # Without this, "how many fit" was a hope.
         {BotArmyLlm.NodeQueue, []},
 
+        # A lease on a node's GPU, so a big model can be expected to still be
+        # there. Routing drops a reserved node; an oversized model is refused for
+        # it; a witness names an eviction that still happens (a 48-second goal
+        # took 815 seconds on 2026-12-09 and nothing recorded why).
+        {BotArmyLlm.NodeReservation, []},
+
         # Local queue manager (tracks pending Ollama requests for visibility)
         {BotArmyLlm.LocalQueueManager, []},
 

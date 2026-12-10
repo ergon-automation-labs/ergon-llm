@@ -87,6 +87,11 @@ defmodule BotArmyLlm.Application do
         # there. Routing drops a reserved node; an oversized model is refused for
         # it; a witness names an eviction that still happens (a 48-second goal
         # took 815 seconds on 2026-12-09 and nothing recorded why).
+        # Its own pool, started unconditionally: `BotArmyLlm.Finch` above exists only
+        # when the HTTP proxy is enabled, and a client pointed at a pool that is not
+        # running raises :noproc into a rescue that reads as "the node said nothing".
+        # That is how a reservation guard became blind on 2026-12-09 (0.17.3).
+        {Finch, name: BotArmyLlm.NodeReservation.Finch, pools: %{default: [size: 10, count: 1]}},
         {BotArmyLlm.NodeReservation, []},
 
         # Local queue manager (tracks pending Ollama requests for visibility)

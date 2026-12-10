@@ -257,6 +257,7 @@ defmodule BotArmyLlm.NodeReservation do
           by: blank(Keyword.get(opts, :by)),
           size_gib: size_gib,
           seen: false,
+          blind: false,
           evicted_at: nil,
           resident: resident,
           token: token,
@@ -319,11 +320,37 @@ defmodule BotArmyLlm.NodeReservation do
 
       {:ok, lease} ->
         case resident_models(state, lease.url) do
-          nil -> state
-          resident -> note_residents(state, lease, resident)
+          nil ->
+            note_blind(state, lease)
+
+          resident ->
+            note_residents(state, clear_blind(lease), resident)
         end
     end
   end
+
+  # "I cannot see it" is not "it is not there". A witness that reports silence as
+  # calm is worse than no witness, so the first unreadable poll names the lease.
+  defp note_blind(state, %{blind: true} = lease), do: put_lease(state, lease)
+
+  defp note_blind(state, lease) do
+    Logger.warning(
+      "[NodeReservation] cannot read #{lease.url}/api/ps while #{lease.model} is held on " <>
+        "#{lease.node}; the eviction witness is blind until this clears"
+    )
+
+    put_lease(state, %{lease | blind: true})
+  end
+
+  # A lease transform, not a state write: `note_residents/3` stores the lease it is
+  # handed, so a cleared flag written to state first would be overwritten by the
+  # stale one on the way out (found by the assertion below this line).
+  defp clear_blind(%{blind: true} = lease) do
+    Logger.info("[NodeReservation] can read #{lease.url}/api/ps again on #{lease.node}")
+    %{lease | blind: false}
+  end
+
+  defp clear_blind(lease), do: lease
 
   defp note_residents(state, lease, resident) do
     present? =
@@ -470,6 +497,17 @@ defmodule BotArmyLlm.NodeReservation do
   defp http_fun,
     do: Application.get_env(:bot_army_llm, :node_reservation_http, &get_json/1)
 
+  # Its own always-started pool. `BotArmyLlm.Finch` only exists when the HTTP proxy
+  # is enabled; pointing here when it is not raised :noproc, the rescue turned that
+  # into :unreachable, an unreadable size is an allow, and the guard was decorative.
+  defp pool,
+    do:
+      Application.get_env(
+        :bot_army_llm,
+        :node_reservation_finch,
+        BotArmyLlm.NodeReservation.Finch
+      )
+
   defp node_lookup(name) do
     lookup_fun().(name)
   rescue
@@ -489,7 +527,7 @@ defmodule BotArmyLlm.NodeReservation do
   defp get_json(url) do
     request = Finch.build(:get, url)
 
-    case Finch.request(request, BotArmyLlm.Finch, receive_timeout: @http_timeout_ms) do
+    case Finch.request(request, pool(), receive_timeout: @http_timeout_ms) do
       {:ok, %Finch.Response{status: 200, body: body}} -> Jason.decode(body)
       {:ok, %Finch.Response{status: status}} -> {:error, {:status, status}}
       {:error, reason} -> {:error, reason}

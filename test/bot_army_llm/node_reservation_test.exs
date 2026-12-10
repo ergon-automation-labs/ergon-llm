@@ -182,6 +182,48 @@ defmodule BotArmyLlm.NodeReservationTest do
     assert %{evictions: []} = NodeReservation.status()
   end
 
+  test "a witness that cannot read the node says so once, and says when it can again" do
+    {:ok, _lease} = NodeReservation.reserve("mini", model: @qwen4, by: "agent:test")
+
+    Application.put_env(:bot_army_llm, :node_reservation_http, fn _url ->
+      {:error, :econnrefused}
+    end)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> witness() end)
+    assert log =~ "the eviction witness is blind"
+    assert %{reservations: [%{blind: true}]} = NodeReservation.status()
+
+    # A second blind tick does not repeat the warning.
+    assert ExUnit.CaptureLog.capture_log(fn -> witness() end) == ""
+
+    Application.put_env(:bot_army_llm, :node_reservation_http, fn _url ->
+      {:ok, %{"models" => [%{"name" => @qwen4}]}}
+    end)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> witness() end)
+    assert log =~ "can read "
+    assert %{reservations: [%{blind: false}]} = NodeReservation.status()
+    # Silence is not calm: a blind witness must not report an eviction either.
+    assert %{evictions: []} = NodeReservation.status()
+  end
+
+  test "the client the witness uses has a pool of its own, not the proxy's optional one" do
+    request = Finch.build(:get, "http://127.0.0.1:1/api/tags")
+
+    result =
+      try do
+        Finch.request(request, BotArmyLlm.NodeReservation.Finch, receive_timeout: 1_000)
+      rescue
+        error -> {:raised, error}
+      catch
+        kind, reason -> {kind, reason}
+      end
+
+    assert match?({:error, _}, result),
+           "the reservation's HTTP client would answer every request with :unreachable " <>
+             "at runtime; it got: #{inspect(result)}"
+  end
+
   defp witness do
     send(Process.whereis(NodeReservation), :witness)
     :sys.get_state(NodeReservation)

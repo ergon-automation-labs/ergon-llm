@@ -459,6 +459,7 @@ defmodule BotArmyLlm.TriageQueueTest do
         start(
           auto_mode: true,
           breaker_state: fn _ -> :open end,
+          breaker_allow: fn _ -> {:open, 4_000} end,
           probe: fn provider -> send(test_pid, {:probed, provider}) end
         )
 
@@ -466,6 +467,54 @@ defmodule BotArmyLlm.TriageQueueTest do
 
       assert_receive {:probed, :blackbox}, 500
       refute_receive {:probed, :ollama_cloud}, 200
+    end
+
+    test "an :ollama_cloud breaker that is open and not yet due holds cloud work" do
+      q =
+        start(
+          auto_mode: true,
+          cloud_providers: [:ollama_cloud],
+          breaker_state: fn _ -> :open end,
+          breaker_allow: fn _ -> {:open, 4_000} end
+        )
+
+      assert %{mode: :triage} = TriageQueue.status(q)
+    end
+
+    test "an :ollama_cloud breaker past its half-open timeout opens the lane, so traffic can be the trial" do
+      q =
+        start(
+          auto_mode: true,
+          cloud_providers: [:ollama_cloud],
+          breaker_state: fn _ -> :open end,
+          breaker_allow: fn _ -> :ok end
+        )
+
+      assert %{mode: :cloud, cloud_breakers: %{"ollama_cloud" => "open"}} = TriageQueue.status(q)
+    end
+
+    test "the mode follows the window, not the stale state, on a later tick" do
+      # Linked to this test, so it dies with the test process — no on_exit stop (that would run after
+      # the link has already killed it).
+      {:ok, due} = Agent.start_link(fn -> false end)
+
+      q =
+        start(
+          auto_mode: true,
+          to_cloud_after: 1,
+          cloud_providers: [:ollama_cloud],
+          breaker_state: fn _ -> :open end,
+          breaker_allow: fn _ ->
+            if Agent.get(due, & &1), do: :ok, else: {:open, 1_000}
+          end
+        )
+
+      assert %{mode: :triage} = TriageQueue.status(q)
+
+      Agent.update(due, fn _ -> true end)
+      TriageQueue.tick(q)
+
+      assert %{mode: :cloud} = TriageQueue.status(q)
     end
   end
 

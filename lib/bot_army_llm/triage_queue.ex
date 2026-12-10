@@ -93,6 +93,7 @@ defmodule BotArmyLlm.TriageQueue do
   def init(opts) do
     providers = Keyword.get(opts, :cloud_providers, configured_cloud_providers())
     breaker = Keyword.get(opts, :breaker_state, &breaker_state/1)
+    allow = Keyword.get(opts, :breaker_allow, &CircuitBreaker.allow?/1)
 
     state = %{
       items: [],
@@ -100,7 +101,10 @@ defmodule BotArmyLlm.TriageQueue do
       pin: Keyword.get(opts, :pin),
       auto_mode: Keyword.get(opts, :auto_mode, false),
       cloud_providers: providers,
-      cloud_probe: Keyword.get(opts, :cloud_probe, fn -> Enum.map(providers, breaker) end),
+      cloud_probe:
+        Keyword.get(opts, :cloud_probe, fn ->
+          Enum.map(providers, &lane_state(&1, breaker, allow))
+        end),
       breaker_state: breaker,
       probe: Keyword.get(opts, :probe, &BotArmyLlm.LlmClient.probe_provider/1),
       to_triage_after: Keyword.get(opts, :to_triage_after, 2),
@@ -229,6 +233,23 @@ defmodule BotArmyLlm.TriageQueue do
   end
 
   defp breaker_state(provider), do: CircuitBreaker.get_state(provider).state
+
+  # What the mode decision reads. For a provider the queue can probe this is the breaker's state. For
+  # `:ollama_cloud` it is the state *after asking for a trial window*, and the difference is not
+  # cosmetic: `CircuitBreaker` moves open to half_open inside `allow?/1` and nowhere else, and
+  # `LlmClient.probe_provider/1` refuses `:ollama_cloud` because a probe there is an ollama.com call.
+  # So a pure read of an open `:ollama_cloud` would hold cloud work out of the lane while the only
+  # thing that can close it — traffic — is exactly what triage mode withholds. `allow?` is the same
+  # call the dispatch path makes: it answers `:ok` once the half-open timeout has passed, and the next
+  # dispatch through the lane is the trial that closes or reopens the breaker.
+  defp lane_state(:ollama_cloud, _breaker, allow) do
+    case allow.(:ollama_cloud) do
+      :ok -> :closed
+      {:open, _retry_after} -> :open
+    end
+  end
+
+  defp lane_state(provider, breaker, _allow), do: breaker.(provider)
 
   # In triage, the queue probes its own open cloud breakers. Ordinary traffic runs on Ollama
   # first and may never reach a cloud provider, so nothing else would move an open breaker to

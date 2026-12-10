@@ -103,7 +103,7 @@ defmodule BotArmyLlm.NATS.Publisher do
   """
   @spec subject_for(String.t()) :: String.t()
   def subject_for(event_type) when is_binary(event_type) do
-    if String.starts_with?(event_type, "llm.") and event_type in @known_events do
+    if event_type in @known_events or domain_completion?(event_type) do
       "events." <> event_type
     else
       "events.llm.unknown"
@@ -111,6 +111,13 @@ defmodule BotArmyLlm.NATS.Publisher do
   end
 
   def subject_for(_event_type), do: "events.llm.unknown"
+
+  # `PromptHandler` answers a prompt that names its source bot and domain on
+  # `llm.completion.<bot>.<domain>`, and the requester subscribes to exactly
+  # that subject. The set is open — every new caller adds one — so it is a
+  # shape, not a list: two lowercase tokens, nothing else.
+  defp domain_completion?(event_type),
+    do: Regex.match?(~r/\Allm\.completion\.[a-z0-9_]+\.[a-z0-9_]+\z/, event_type)
 
   defp derive_subject(event_type), do: subject_for(event_type)
 end

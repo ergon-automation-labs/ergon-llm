@@ -439,6 +439,34 @@ defmodule BotArmyLlm.TriageQueueTest do
       assert %{cloud_breakers: %{"anthropic" => "closed"} = breakers} = TriageQueue.status(q)
       assert map_size(breakers) == 1
     end
+
+    test "the breaker the cloud lane trips for ollama.com models is watched when the chain has ollama" do
+      Application.put_env(:bot_army_llm, :provider_chain, [:ollama, :anthropic])
+      on_exit(fn -> Application.delete_env(:bot_army_llm, :provider_chain) end)
+
+      q = start(auto_mode: true, breaker_state: fn _ -> :closed end)
+
+      assert %{cloud_breakers: breakers} = TriageQueue.status(q)
+      assert breakers |> Map.keys() |> Enum.sort() == ["anthropic", "ollama_cloud"]
+    end
+
+    test "no probe is sent to :ollama_cloud, because a probe there would be an ollama.com call" do
+      Application.put_env(:bot_army_llm, :provider_chain, [:ollama, :blackbox])
+      on_exit(fn -> Application.delete_env(:bot_army_llm, :provider_chain) end)
+      test_pid = self()
+
+      q =
+        start(
+          auto_mode: true,
+          breaker_state: fn _ -> :open end,
+          probe: fn provider -> send(test_pid, {:probed, provider}) end
+        )
+
+      TriageQueue.tick(q)
+
+      assert_receive {:probed, :blackbox}, 500
+      refute_receive {:probed, :ollama_cloud}, 200
+    end
   end
 
   describe "a slot is released when its dispatch cannot complete" do

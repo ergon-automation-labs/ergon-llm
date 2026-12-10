@@ -22,6 +22,13 @@ defmodule BotArmyLlm.TriageQueue do
   alias BotArmyLlm.{CircuitBreaker, Triage}
 
   @all_cloud_providers [:blackbox, :openrouter, :anthropic]
+  # The cloud lane has a fourth breaker, and it is not a provider in the chain:
+  # `LlmClient.breaker_key/3` returns `:ollama_cloud` for ollama models named as ollama.com
+  # models, so that a 429 there cannot open the circuit for local work. The queue has to watch it
+  # or it decides the cloud lane is well while the breaker the lane actually uses is open. No probe
+  # can reach it (`LlmClient.probe_provider/1` skips it: a probe is an ollama.com call), so it
+  # recovers through its own traffic.
+  @derived_cloud_breakers [:ollama_cloud]
 
   @default_slots 2
   @default_tick_ms 5_000
@@ -211,11 +218,14 @@ defmodule BotArmyLlm.TriageQueue do
   defp schedule(_), do: :ok
 
   # The cloud breakers' view of the world, read once per tick.
-  # The cloud providers the configured chain can use, in chain order. A provider removed from the
-  # chain drops out here, so the queue never waits on a breaker nothing can call.
+  # The cloud breakers the configured chain can use, in chain order. A provider removed from the
+  # chain drops out here, so the queue never waits on a breaker nothing can call. `:ollama_cloud`
+  # joins only when `:ollama` is in the chain, because that is the only way the lane can produce
+  # that key.
   defp configured_cloud_providers do
-    BotArmyLlm.LlmClient.resolved_provider_chain()
-    |> Enum.filter(&(&1 in @all_cloud_providers))
+    chain = BotArmyLlm.LlmClient.resolved_provider_chain()
+    providers = Enum.filter(chain, &(&1 in @all_cloud_providers))
+    if :ollama in chain, do: providers ++ @derived_cloud_breakers, else: providers
   end
 
   defp breaker_state(provider), do: CircuitBreaker.get_state(provider).state
@@ -225,7 +235,9 @@ defmodule BotArmyLlm.TriageQueue do
   # half-open and let it recover. Each probe runs in its own task: the tick never waits on it,
   # and a breaker that is already half-open is not probed twice.
   defp probe_open_clouds(%{mode: :triage} = state) do
-    for provider <- state.cloud_providers, state.breaker_state.(provider) == :open do
+    for provider <- state.cloud_providers,
+        provider in @all_cloud_providers,
+        state.breaker_state.(provider) == :open do
       Logger.info("[TriageQueue] probing open cloud breaker #{provider}")
       Task.start(fn -> state.probe.(provider) end)
     end

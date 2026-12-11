@@ -85,6 +85,11 @@ defmodule BotArmyLlm.TierNodesTest do
         else: Application.delete_env(:bot_army_llm, :ollama_health_checker)
     end)
 
+    # The breaker is application state, not per-test state: a sibling test that deliberately
+    # fails five ollama calls leaves it open, and these tests then read "circuit open" where
+    # they meant to read the node chain (seen as 3 failures under a different seed).
+    BotArmyLlm.CircuitBreaker.reset(:ollama)
+
     :ok
   end
 

@@ -149,6 +149,10 @@ defmodule BotArmyLlm.OllamaBusyIsNotUnhealthyTest do
     {:noreply, probing} = OllamaHealthChecker.handle_info(:probe, state(port, 2_500))
     assert probing.probe_in_flight
 
+    # The probe runs in its own process and reads the queue just before it connects.
+    # Releasing before that read lets the probe start into an empty queue — a different
+    # case (the empty-queue test below), and the 1-in-5 flake this used to be.
+    assert_receive :probe_connected, 5_000
     send(holder, :release)
     assert_receive {:probe_result, settled}, 10_000
 
@@ -198,7 +202,12 @@ defmodule BotArmyLlm.OllamaBusyIsNotUnhealthyTest do
         case :gen_tcp.accept(listen, 30_000) do
           {:ok, socket} ->
             Process.sleep(delay_ms)
-            :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+
+            :gen_tcp.send(
+              socket,
+              "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+            )
+
             Process.sleep(200)
             :gen_tcp.close(socket)
 

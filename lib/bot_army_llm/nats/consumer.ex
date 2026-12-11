@@ -1272,10 +1272,89 @@ defmodule BotArmyLlm.NATS.Consumer do
 
     wire = payload
 
-    case prepare_chat(payload) do
-      {:ok, payload, runner} -> dispatch_chat(payload, runner, subject, reply_to, wire)
-      {:refuse, reply} -> publish_reply(reply_to, reply)
+    cond do
+      prompt_for_chat(payload) == :missing ->
+        publish_reply(reply_to, missing_prompt_reply(payload))
+
+      true ->
+        case prepare_chat(payload) do
+          {:ok, payload, runner} -> dispatch_chat(payload, runner, subject, reply_to, wire)
+          {:refuse, reply} -> publish_reply(reply_to, reply)
+        end
     end
+  end
+
+  @doc """
+  The text a chat request is asking about, or `:missing` when it names none.
+
+  Two shapes are documented: the legacy `prompt_context.prompt` (what pi-go sends) and the
+  Anthropic-style `system` + `messages`. A top-level `prompt` is read as a tolerant fallback,
+  because it is what a caller reaches for first.
+
+  This answers, deliberately, *before* a model runs. Measured 2026-12-11: a bare
+  `{"request_id": …}` payload reached `llm_client.complete("", opts)`, the cloud model
+  free-associated an answer about an image nobody sent, and the door replied with
+  `content` and no error — so a smoke check that only asked "did a responder reply"
+  stayed green over a door that had dropped the prompt. An empty prompt is a caller
+  mistake, and the reply has to say so.
+  """
+  @spec prompt_for_chat(map()) :: {:ok, String.t()} | :missing
+  def prompt_for_chat(message) when is_map(message) do
+    prompt_context = Map.get(message, "prompt_context")
+    messages = Map.get(message, "messages")
+
+    [
+      prompt_context |> prompt_context_text(),
+      Map.get(message, "prompt"),
+      messages |> messages_text()
+    ]
+    |> Enum.find_value(:missing, fn
+      text when is_binary(text) ->
+        if String.trim(text) == "", do: nil, else: {:ok, text}
+
+      _ ->
+        nil
+    end)
+  end
+
+  def prompt_for_chat(_other), do: :missing
+
+  defp prompt_context_text(%{} = context) do
+    case Map.get(context, "prompt") do
+      text when is_binary(text) -> text
+      _ -> nil
+    end
+  end
+
+  defp prompt_context_text(_other), do: nil
+
+  # A message list names a prompt only if some message has content; an empty list does not.
+  defp messages_text(messages) when is_list(messages) do
+    messages
+    |> Enum.flat_map(fn
+      %{"content" => content} -> [content]
+      _ -> []
+    end)
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join(" ")
+  end
+
+  defp messages_text(_other), do: nil
+
+  @doc """
+  The refusal for a chat request that names no prompt: `ok: false` and the field names the
+  request should have carried. Public so the contract a caller receives is assertable without a
+  broker — and so a caller can tell this apart from a completion without reading prose.
+  """
+  @spec missing_prompt_reply(map()) :: map()
+  def missing_prompt_reply(payload) when is_map(payload) do
+    %{
+      "request_id" => payload["request_id"],
+      "ok" => false,
+      "error" => "missing_prompt",
+      "code" => "validation_error",
+      "expected" => "prompt_context.prompt, messages, or prompt"
+    }
   end
 
   # `wire` is the request as it arrived, which a sealed request still carries as ciphertext. It is
@@ -2338,7 +2417,15 @@ defmodule BotArmyLlm.NATS.Consumer do
     llm_client = Application.get_env(:bot_army_llm, :llm_client, BotArmyLlm.LlmClient)
 
     prompt_context = Map.get(message, "prompt_context", %{})
-    prompt = Map.get(prompt_context, "prompt", "")
+
+    # Same read as `prompt_for_chat/1`, which has already refused an empty one: a prompt the
+    # caller sent at the top level must reach the model, not be dropped here after passing
+    # the check.
+    prompt =
+      case prompt_for_chat(message) do
+        {:ok, text} -> text
+        :missing -> ""
+      end
 
     chat_opts =
       message

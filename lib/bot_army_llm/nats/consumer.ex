@@ -1827,7 +1827,67 @@ defmodule BotArmyLlm.NATS.Consumer do
 
     record_lane_metric(:record_lane_latency, lane, response["latency_ms"])
     record_chat_outcome(request_id, response)
+    record_chat_usage(request_id, subject, result, response)
     response
+  end
+
+  # The NATS chat path is where the fleet's LLM traffic actually goes, and until now it
+  # wrote nothing to `token_usage` -- so `llm.usage.query` answered "0 calls" while the
+  # proxy served thousands, and a weekly scorecard built on it could only print an empty
+  # table. One row per request, success and failure alike, because a success rate whose
+  # denominator is successes is 100% by construction.
+  defp record_chat_usage(request_id, subject, result, response) do
+    latency = Map.get(response, "latency_ms")
+    tokens = Map.get(response, "tokens") || %{}
+
+    attrs = %{
+      "event_id" => request_id,
+      "event_type" => "llm.chat",
+      "source" => "nats:" <> subject,
+      "model" => Map.get(response, "model_used") || "unknown",
+      "tokens_input" => Map.get(tokens, "input") || 0,
+      "tokens_output" => Map.get(tokens, "output") || 0,
+      "latency_ms" => latency
+    }
+
+    attrs =
+      case result do
+        {:ok, _resp} ->
+          Map.merge(attrs, %{
+            "provider" => Map.get(response, "provider") || "unknown",
+            "outcome" => "success"
+          })
+
+        {:error, reason} ->
+          Map.merge(attrs, %{
+            "provider" => "unknown",
+            "outcome" => "error",
+            "error_type" => chat_error_type(reason)
+          })
+      end
+
+    case BotArmyLlm.TokenAccounting.record(attrs) do
+      {:ok, _} -> :ok
+      {:error, reason} -> Logger.warning("chat usage not recorded: #{inspect(reason)}")
+    end
+  rescue
+    e -> Logger.warning("chat usage not recorded: #{Exception.message(e)}")
+  end
+
+  # The error type is a bucket, not the reason: a report groups by it, and an
+  # `inspect/1` of a provider struct would make every bucket unique.
+  defp chat_error_type(reason) do
+    case reason do
+      {:timeout, _} -> "timeout"
+      {:http_error, status} when is_integer(status) -> "http_#{status}"
+      {:stream_exception, _} -> "stream_exception"
+      {:stream_exception, _, _} -> "stream_exception"
+      {:no_provider_available, _} -> "no_provider"
+      reason when is_atom(reason) -> Atom.to_string(reason)
+      {tag, _} when is_atom(tag) -> Atom.to_string(tag)
+      {tag, _, _} when is_atom(tag) -> Atom.to_string(tag)
+      _ -> "error"
+    end
   end
 
   defp record_chat_outcome(request_id, response) do
@@ -2531,6 +2591,12 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   defp build_query_opts(payload) do
     opts = []
+
+    opts =
+      case payload["days"] do
+        days when is_integer(days) and days > 0 -> Keyword.put(opts, :days, min(days, 365))
+        _ -> opts
+      end
 
     opts =
       if is_binary(payload["source"]) do

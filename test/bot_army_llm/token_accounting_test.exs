@@ -4,9 +4,11 @@ defmodule BotArmyLlm.TokenAccountingTestRepoMock do
   def insert(changeset) do
     case changeset.valid? do
       true ->
+        # apply_changes, not changeset.data: a real insert returns the row it
+        # wrote, so a mock that returns the empty struct hides every new column.
         {:ok,
          %{
-           changeset.data
+           Ecto.Changeset.apply_changes(changeset)
            | id: UUID.uuid4(),
              inserted_at: DateTime.utc_now()
          }}
@@ -294,6 +296,129 @@ defmodule BotArmyLlm.TokenAccountingTest do
 
       assert map_size(summary.by_provider) > 0
       assert map_size(summary.by_source) > 0
+    end
+  end
+
+  describe "outcomes (the denominator of a success rate)" do
+    defp row(attrs) do
+      struct(
+        %BotArmyLlm.Schemas.TokenUsage{
+          event_id: UUID.uuid4(),
+          event_type: "anthropic.messages.complete",
+          source: "claude_code",
+          provider: "anthropic",
+          model: "claude-haiku",
+          tokens_input: 10,
+          tokens_output: 5,
+          estimated_cost_usd: 0.0001,
+          inserted_at: DateTime.utc_now()
+        },
+        attrs
+      )
+    end
+
+    test "record/1 stores a success outcome" do
+      assert {:ok, usage} =
+               TokenAccounting.record(%{
+                 "event_id" => UUID.uuid4(),
+                 "event_type" => "test",
+                 "provider" => "anthropic",
+                 "model" => "claude-haiku",
+                 "outcome" => "success"
+               })
+
+      assert usage.outcome == "success"
+    end
+
+    test "record/1 stores an error with its type" do
+      assert {:ok, usage} =
+               TokenAccounting.record(%{
+                 "event_id" => UUID.uuid4(),
+                 "event_type" => "test",
+                 "provider" => "unknown",
+                 "model" => "unknown",
+                 "outcome" => "error",
+                 "error_type" => "upstream_error"
+               })
+
+      assert usage.outcome == "error"
+      assert usage.error_type == "upstream_error"
+    end
+
+    test "an outcome outside the column's check constraint is rejected, not stored" do
+      assert {:error, changeset} =
+               TokenAccounting.record(%{
+                 "event_id" => UUID.uuid4(),
+                 "event_type" => "test",
+                 "provider" => "anthropic",
+                 "model" => "claude-haiku",
+                 "outcome" => "ok"
+               })
+
+      assert {"is invalid", _} = changeset.errors[:outcome]
+    end
+
+    test "a row with no outcome stays unknown instead of defaulting to success" do
+      assert {:ok, usage} =
+               TokenAccounting.record(%{
+                 "event_id" => UUID.uuid4(),
+                 "event_type" => "test",
+                 "provider" => "anthropic",
+                 "model" => "claude-haiku"
+               })
+
+      assert usage.outcome == nil
+    end
+
+    test "query/1 divides successes by rows that carry an outcome, and counts the rest" do
+      rows = [
+        row(outcome: "success", latency_ms: 100),
+        row(outcome: "success", latency_ms: 200),
+        row(outcome: "error", error_type: "http_500", latency_ms: 400),
+        row(outcome: nil, latency_ms: nil)
+      ]
+
+      Process.put({:token_accounting_test, :all_results}, rows)
+
+      {:ok, summary} = TokenAccounting.query()
+
+      assert summary.total_successes == 2
+      assert summary.total_errors == 1
+      assert summary.total_outcome_unknown == 1
+
+      anthropic = summary.by_provider["anthropic"]
+      assert anthropic.successes == 2
+      assert anthropic.errors == 1
+      assert anthropic.outcome_unknown == 1
+      assert anthropic.success_rate == Float.round(2 / 3, 6)
+      assert anthropic.error_types == %{"http_500" => 1}
+      assert anthropic.latency_samples == 3
+      assert anthropic.latency_p50_ms == 200
+      assert anthropic.latency_p95_ms == 400
+    end
+
+    test "query/1 reports a nil success rate when no row carries an outcome" do
+      Process.put({:token_accounting_test, :all_results}, [row(outcome: nil)])
+
+      {:ok, summary} = TokenAccounting.query()
+
+      assert summary.by_provider["anthropic"].success_rate == nil
+    end
+
+    test "query/1 keeps rows with no provider from vanishing" do
+      Process.put({:token_accounting_test, :all_results}, [row(provider: nil, outcome: "error")])
+
+      {:ok, summary} = TokenAccounting.query()
+
+      assert summary.by_provider["unknown"].errors == 1
+    end
+
+    test "query/1 carries the window it was asked for" do
+      Process.put({:token_accounting_test, :all_results}, [row(outcome: "success")])
+
+      {:ok, summary} = TokenAccounting.query(days: 7)
+
+      assert summary.window_days == 7
     end
   end
 end

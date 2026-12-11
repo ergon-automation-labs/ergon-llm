@@ -224,7 +224,22 @@ defmodule BotArmyLlm.TokenAccounting do
   Returns: {:ok, summary_map} | {:error, reason}
   """
   def query(opts \\ []) do
-    since = Keyword.get(opts, :since)
+    # `days` is the shape a weekly report asks in; `since`/`until` stay for a
+    # caller that already knows its window. A caller that gives both gets the
+    # narrower window, because the earlier bound wins.
+    days = Keyword.get(opts, :days)
+
+    since =
+      case Keyword.get(opts, :since) do
+        nil when is_integer(days) and days > 0 ->
+          DateTime.utc_now()
+          |> DateTime.add(-days * 86_400, :second)
+          |> DateTime.truncate(:second)
+
+        since ->
+          since
+      end
+
     until = Keyword.get(opts, :until)
     source = Keyword.get(opts, :source)
     provider = Keyword.get(opts, :provider)
@@ -248,16 +263,15 @@ defmodule BotArmyLlm.TokenAccounting do
     try do
       rows = repo().all(query_base)
 
-      # Aggregate results
-      summary = %{
-        total_calls: length(rows),
-        total_tokens_in: Enum.reduce(rows, 0, fn r, acc -> (r.tokens_input || 0) + acc end),
-        total_tokens_out: Enum.reduce(rows, 0, fn r, acc -> (r.tokens_output || 0) + acc end),
-        total_cost_usd:
-          Enum.reduce(rows, 0.0, fn r, acc -> (r.estimated_cost_usd || 0.0) + acc end),
-        by_provider: group_by_provider(rows),
-        by_source: group_by_source(rows)
-      }
+      # The arithmetic lives in `UsageReport` so it is assertable without a database.
+      summary =
+        rows
+        |> BotArmyLlm.UsageReport.summarize()
+        |> then(fn summary ->
+          if is_integer(days) and days > 0,
+            do: Map.put(summary, :window_days, days),
+            else: summary
+        end)
 
       {:ok, summary}
     rescue
@@ -422,36 +436,5 @@ defmodule BotArmyLlm.TokenAccounting do
 
   defp model_matches?({:regex, %Regex{} = re}, model_str) do
     Regex.match?(re, model_str)
-  end
-
-  defp group_by_provider(rows) do
-    rows
-    |> Enum.group_by(& &1.provider)
-    |> Enum.map(fn {provider, group} ->
-      {provider,
-       %{
-         calls: length(group),
-         tokens_in: Enum.reduce(group, 0, fn r, acc -> (r.tokens_input || 0) + acc end),
-         tokens_out: Enum.reduce(group, 0, fn r, acc -> (r.tokens_output || 0) + acc end),
-         cost_usd: Enum.reduce(group, 0.0, fn r, acc -> (r.estimated_cost_usd || 0.0) + acc end)
-       }}
-    end)
-    |> Map.new()
-  end
-
-  defp group_by_source(rows) do
-    rows
-    |> Enum.group_by(& &1.source)
-    |> Enum.filter(fn {s, _} -> is_binary(s) end)
-    |> Enum.map(fn {source, group} ->
-      {source,
-       %{
-         calls: length(group),
-         tokens_in: Enum.reduce(group, 0, fn r, acc -> (r.tokens_input || 0) + acc end),
-         tokens_out: Enum.reduce(group, 0, fn r, acc -> (r.tokens_output || 0) + acc end),
-         cost_usd: Enum.reduce(group, 0.0, fn r, acc -> (r.estimated_cost_usd || 0.0) + acc end)
-       }}
-    end)
-    |> Map.new()
   end
 end

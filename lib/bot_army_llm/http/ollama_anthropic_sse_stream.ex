@@ -66,6 +66,7 @@ defmodule BotArmyLlm.Http.OllamaAnthropicSseStream do
   defp handle_stream_result(stream_result, event_id, source, model, start_ms) do
     case stream_result do
       {:ok, {:upstream_failed, status, _conn}} ->
+        record_failure(event_id, source, model, start_ms, "http_#{status}")
         {:error, {:http_error, status}}
 
       {:ok, {:stream_failed, conn}} ->
@@ -76,8 +77,24 @@ defmodule BotArmyLlm.Http.OllamaAnthropicSseStream do
 
       {:error, exception, {conn, _acc}} ->
         Logger.error("Ollama SSE stream failed: #{Exception.message(exception)}")
+        record_failure(event_id, source, model, start_ms, "stream_exception")
         handle_stream_exception(conn, exception)
     end
+  end
+
+  defp record_failure(event_id, source, model, start_ms, error_type) do
+    BotArmyLlm.TokenAccounting.record(%{
+      "event_id" => event_id,
+      "event_type" => "anthropic.messages.stream",
+      "source" => source,
+      "provider" => "ollama",
+      "model" => model,
+      "tokens_input" => 0,
+      "tokens_output" => 0,
+      "latency_ms" => System.monotonic_time(:millisecond) - start_ms,
+      "outcome" => "error",
+      "error_type" => error_type
+    })
   end
 
   defp handle_stream_failed(conn) do
@@ -108,7 +125,8 @@ defmodule BotArmyLlm.Http.OllamaAnthropicSseStream do
       "model" => model,
       "tokens_input" => tin,
       "tokens_output" => tout,
-      "latency_ms" => latency
+      "latency_ms" => latency,
+      "outcome" => "success"
     })
 
     Logger.info("http_proxy Ollama SSE stream done",

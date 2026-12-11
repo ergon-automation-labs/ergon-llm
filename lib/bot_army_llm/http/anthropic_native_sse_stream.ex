@@ -62,19 +62,36 @@ defmodule BotArmyLlm.Http.AnthropicNativeSseStream do
            request_timeout: @receive_timeout
          ) do
       {:ok, {:upstream_failed, status, _conn}} ->
+        record_failure(meta, "http_#{status}")
         {:error, {:http_error, status}}
 
       {:ok, {conn, meta}} ->
         finalize_stream(conn, meta, event_id, start_ms)
 
-      {:error, exception, {conn, _meta}} ->
+      {:error, exception, {conn, meta}} ->
         Logger.error("http_proxy Anthropic stream failed: #{Exception.message(exception)}")
+        record_failure(meta, "stream_exception")
         {:error, {:stream_exception, exception, conn}}
 
       other ->
         Logger.error("http_proxy Anthropic stream unexpected: #{inspect(other)}")
         {:error, {:unexpected_result, other}}
     end
+  end
+
+  defp record_failure(meta, error_type) do
+    BotArmyLlm.TokenAccounting.record(%{
+      "event_id" => meta.event_id,
+      "event_type" => "anthropic.messages.stream",
+      "source" => meta.source,
+      "provider" => "anthropic",
+      "model" => meta.model,
+      "tokens_input" => 0,
+      "tokens_output" => 0,
+      "latency_ms" => System.monotonic_time(:millisecond) - meta.start_ms,
+      "outcome" => "error",
+      "error_type" => error_type
+    })
   end
 
   defp finalize_stream(conn, meta, event_id, start_ms) do
@@ -89,7 +106,8 @@ defmodule BotArmyLlm.Http.AnthropicNativeSseStream do
       "model" => meta.model,
       "tokens_input" => tin,
       "tokens_output" => tout,
-      "latency_ms" => latency
+      "latency_ms" => latency,
+      "outcome" => "success"
     })
 
     Logger.info("http_proxy Anthropic native stream done",

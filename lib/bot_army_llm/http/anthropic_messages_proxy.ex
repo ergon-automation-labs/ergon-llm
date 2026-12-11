@@ -25,7 +25,10 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
       stack = __STACKTRACE__
 
       if conn.state in [:sent, :chunked] do
-        Logger.error("http_proxy handle crashed after response started: #{Exception.format(:error, e, stack)}")
+        Logger.error(
+          "http_proxy handle crashed after response started: #{Exception.format(:error, e, stack)}"
+        )
+
         conn
       else
         Logger.error("http_proxy handle crashed: #{Exception.format(:error, e, stack)}")
@@ -52,7 +55,15 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
     case llm_client.anthropic_passthrough(body) do
       {:ok, response_body} when is_binary(response_body) ->
         latency = System.monotonic_time(:millisecond) - start_ms
-        record_from_messages_json(response_body, source, event_id, "anthropic.messages.complete", latency)
+
+        record_from_messages_json(
+          response_body,
+          source,
+          event_id,
+          "anthropic.messages.complete",
+          latency
+        )
+
         model = model_from_json(response_body) || env_model()
 
         Logger.info("http_proxy messages complete",
@@ -68,6 +79,8 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
 
       {:error, reason} ->
         latency = System.monotonic_time(:millisecond) - start_ms
+        record_failure(source, event_id, latency, "upstream_error")
+
         Logger.error("http_proxy passthrough failed",
           source: source,
           reason: inspect(reason),
@@ -88,6 +101,7 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
 
       {:ok, other} ->
         latency = System.monotonic_time(:millisecond) - start_ms
+        record_failure(source, event_id, latency, "upstream_shape")
 
         Logger.error("http_proxy passthrough returned non-binary {:ok, ...}",
           source: source,
@@ -109,6 +123,7 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
 
       other ->
         latency = System.monotonic_time(:millisecond) - start_ms
+        record_failure(source, event_id, latency, "upstream_unexpected")
 
         Logger.error("http_proxy passthrough unexpected result",
           source: source,
@@ -157,7 +172,8 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
           "model" => model,
           "tokens_input" => tin,
           "tokens_output" => tout,
-          "latency_ms" => latency
+          "latency_ms" => latency,
+          "outcome" => "success"
         })
 
       _ ->
@@ -174,6 +190,25 @@ defmodule BotArmyLlm.Http.AnthropicMessagesProxy do
 
   defp env_model do
     BotArmyLlm.Config.get("ANTHROPIC_MODEL_CLAUDE_CODE", "claude-haiku-4-5-20251001")
+  end
+
+  # A failed request is a row too. Without it the weekly report computes a success
+  # rate over successes only, which is 100% by construction -- the same defect as a
+  # threshold no process enforces, wearing a percentage.
+  defp record_failure(source, event_id, latency, error_type) do
+    record_usage(%{
+      "event_id" => event_id,
+      "event_type" => "anthropic.messages.complete",
+      "source" => source,
+      # No provider was settled on: the passthrough chain failed before one answered.
+      "provider" => "unknown",
+      "model" => "unknown",
+      "tokens_input" => 0,
+      "tokens_output" => 0,
+      "latency_ms" => latency,
+      "outcome" => "error",
+      "error_type" => error_type
+    })
   end
 
   defp record_usage(attrs) do

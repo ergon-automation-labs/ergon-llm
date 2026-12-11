@@ -60,6 +60,7 @@ defmodule BotArmyLlm.Http.OpenaiChatAnthropicSseStream do
              request_timeout: @receive_timeout
            ) do
         {:ok, {:upstream_failed, status, _conn}} ->
+          record_failure(acc0, event_id, source, provider, model, "http_#{status}")
           {:error, {:http_error, status}}
 
         {:ok, {:sse_process_error, reason}} ->
@@ -74,6 +75,7 @@ defmodule BotArmyLlm.Http.OpenaiChatAnthropicSseStream do
             "http_proxy OpenAI-compat stream transport: #{Exception.message(exception)}"
           )
 
+          record_failure(acc0, event_id, source, provider, model, "stream_exception")
           {:error, {:stream_exception, exception, conn}}
 
         other ->
@@ -110,6 +112,21 @@ defmodule BotArmyLlm.Http.OpenaiChatAnthropicSseStream do
     {:ok, body}
   end
 
+  defp record_failure(acc, event_id, source, provider, model, error_type) do
+    BotArmyLlm.TokenAccounting.record(%{
+      "event_id" => event_id,
+      "event_type" => "anthropic.messages.stream",
+      "source" => source,
+      "provider" => to_string(provider),
+      "model" => model,
+      "tokens_input" => 0,
+      "tokens_output" => 0,
+      "latency_ms" => System.monotonic_time(:millisecond) - acc.start_ms,
+      "outcome" => "error",
+      "error_type" => error_type
+    })
+  end
+
   defp finalize_successful_stream(conn, acc, event_id, start_ms, source, provider, model) do
     latency = System.monotonic_time(:millisecond) - start_ms
     {tin, tout} = acc.last_usage
@@ -122,7 +139,8 @@ defmodule BotArmyLlm.Http.OpenaiChatAnthropicSseStream do
       "model" => model,
       "tokens_input" => tin,
       "tokens_output" => tout,
-      "latency_ms" => latency
+      "latency_ms" => latency,
+      "outcome" => "success"
     })
 
     Logger.info("http_proxy OpenAI-compat stream done",

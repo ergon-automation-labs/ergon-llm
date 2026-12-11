@@ -48,6 +48,25 @@ defmodule BotArmyLlm.CircuitBreaker do
   end
 
   @doc """
+  The policy this module enforces, so no client has to restate it.
+
+  A scorecard published `failover_thresholds: {consecutive_failures: 3}` while this
+  module opens at 5, and two more numbers (a 0.98 success-rate floor, a 2500 ms p95
+  ceiling) that nothing in the fleet implements. A threshold a dashboard guesses is a
+  threshold nobody enforces: the module that opens the circuit is the only thing that
+  knows where it opens. `llm.metrics.get` carries this map as `circuit_policy`, and a
+  reader that gets it must not fall back to its own numbers — an absent policy is
+  "unknown", which is a different (and honest) statement.
+  """
+  def policy do
+    %{
+      consecutive_failures: @failure_threshold,
+      half_open_timeout_ms: @half_open_timeout_ms,
+      rate_limit_cooldown_ms: @rate_limit_cooldown_ms
+    }
+  end
+
+  @doc """
   Check if requests are allowed for a provider.
 
   Returns:

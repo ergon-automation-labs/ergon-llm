@@ -7,6 +7,23 @@ defmodule BotArmyLlm.CircuitBreakerTest do
   # The LLM app starts CircuitBreakerRegistry and 4 circuit breakers (:ollama, :blackbox, :openrouter, :anthropic).
   # Tests use unique provider names to avoid interfering with the app's breakers.
 
+  describe "policy/0" do
+    test "reports the numbers this module enforces, not a client's guess" do
+      assert %{
+               consecutive_failures: 5,
+               half_open_timeout_ms: 30_000,
+               rate_limit_cooldown_ms: 60_000
+             } = BotArmyLlm.CircuitBreaker.policy()
+    end
+
+    test "the documented failure threshold is the one a test exercises" do
+      # 5 is asserted twice on purpose: `policy/0` is what a report publishes, and the
+      # opening test is what proves the number is real. A report that disagrees with a
+      # test is the defect this pair exists to catch.
+      assert BotArmyLlm.CircuitBreaker.policy().consecutive_failures == 5
+    end
+  end
+
   describe "closed state (normal operation)" do
     setup do
       provider = :"test_closed_#{System.unique_integer([:positive])}"

@@ -287,6 +287,9 @@ defmodule BotArmyLlm.Metrics do
 
     %{
       uptime_seconds: uptime_seconds,
+      # The breaker's own numbers. A client that prints a failover threshold has to read
+      # it from here (`CircuitBreaker.policy/0`), because this is the process that opens.
+      circuit_policy: BotArmyLlm.CircuitBreaker.policy(),
       requests: state.requests,
       errors: state.errors,
       provider_calls: state.provider_calls,

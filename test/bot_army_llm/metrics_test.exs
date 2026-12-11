@@ -149,6 +149,12 @@ defmodule BotArmyLlm.MetricsTest do
       assert Map.has_key?(summary, :rag_searched)
     end
 
+    test "carries the circuit policy, so a report never has to invent one" do
+      summary = Metrics.get_summary()
+
+      assert %{consecutive_failures: 5, half_open_timeout_ms: 30_000} = summary.circuit_policy
+    end
+
     test "computes uptime in seconds" do
       summary1 = Metrics.get_summary()
       Process.sleep(100)

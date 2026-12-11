@@ -2221,7 +2221,7 @@ defmodule BotArmyLlm.NATS.Consumer do
     end
   end
 
-  # `uncensored_tier: "light" | "heavy"` picks which of the pillar's uncensored models answers a
+  # `uncensored_tier: "light" | "medium" | "heavy"` picks which of the pillar's uncensored models answers a
   # `model_type: "uncensored"` request. A closed allowlist like model_type: an unknown tier is dropped
   # with a warning, and a tier without the uncensored type means nothing, so it is not carried.
   defp put_uncensored_tier(opts, message) do

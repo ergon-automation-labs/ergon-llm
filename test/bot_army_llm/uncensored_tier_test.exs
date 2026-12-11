@@ -23,6 +23,31 @@ defmodule BotArmyLlm.UncensoredTierTest do
       assert opts[:ollama_node] == "mini"
     end
 
+    test "medium is a tier of its own, parsed and resolved like the others" do
+      System.put_env(
+        "OLLAMA_UNCENSORED_TIERS",
+        Jason.encode!(%{"medium" => %{"model" => "m-medium", "node" => "mini"}})
+      )
+
+      assert {:ok, :medium} = UncensoredTier.parse(" Medium ")
+      assert "medium" in UncensoredTier.tiers()
+      assert {:ok, opts} = UncensoredTier.apply([uncensored_tier: :medium], :uncensored)
+      assert opts[:model] == "m-medium"
+      assert opts[:ollama_node] == "mini"
+    end
+
+    test "a pillar still writing mid is not read as medium" do
+      System.put_env(
+        "OLLAMA_UNCENSORED_TIERS",
+        Jason.encode!(%{"mid" => %{"model" => "m-mid", "node" => ""}})
+      )
+
+      assert :error = UncensoredTier.parse("mid")
+
+      assert {:error, {:model_not_configured, {:uncensored, :medium}}} =
+               UncensoredTier.apply([uncensored_tier: :medium], :uncensored)
+    end
+
     test "a blank node leaves the node to the router" do
       assert {:ok, opts} = UncensoredTier.apply([uncensored_tier: :light], :uncensored)
       assert opts[:model] == "m-light"

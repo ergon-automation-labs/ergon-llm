@@ -1,10 +1,10 @@
 defmodule BotArmyLlm.UncensoredTier do
   @moduledoc """
-  The `light` and `heavy` options of the `:uncensored` type.
+  The `light`, `medium` and `heavy` options of the `:uncensored` type.
 
   `model_type: "uncensored"` promises a local model that will not refuse. A caller may also
   ask for how much of one it needs — `uncensored_tier: "light"` for a short, quick answer,
-  `"heavy"` for the big one — and the models behind those names are the pillar's:
+  `"medium"` between, `"heavy"` for the big one — and the models behind those names are the pillar's:
   the config key `OLLAMA_UNCENSORED_TIERS`, rendered by salt from `llm:uncensored_tiers`
   as a JSON object `{"light": {"model": "...", "node": ""}, "heavy": {...}}`. A blank node
   means the best local node; a named node pins the tier to the machine that holds its model.
@@ -24,23 +24,24 @@ defmodule BotArmyLlm.UncensoredTier do
   caller that names a `model` itself keeps that model.
   """
 
-  @tiers ~w(light heavy)
+  @tiers ~w(light medium heavy)
 
   @doc "The tiers a caller may ask for."
   @spec tiers() :: [String.t()]
   def tiers, do: @tiers
 
   @doc "Parse a caller-supplied tier to an atom. `:error` for anything not on the allowlist."
-  @spec parse(term()) :: {:ok, :light | :heavy} | :error
+  @spec parse(term()) :: {:ok, :light | :medium | :heavy} | :error
   def parse(value) when is_binary(value) do
     case value |> String.trim() |> String.downcase() do
       "light" -> {:ok, :light}
+      "medium" -> {:ok, :medium}
       "heavy" -> {:ok, :heavy}
       _ -> :error
     end
   end
 
-  def parse(value) when value in [:light, :heavy], do: {:ok, value}
+  def parse(value) when value in [:light, :medium, :heavy], do: {:ok, value}
   def parse(_value), do: :error
 
   @doc """
@@ -103,7 +104,7 @@ defmodule BotArmyLlm.UncensoredTier do
 
   @doc "The configured entry for a tier, or `:error`."
   @spec entry(atom()) :: {:ok, %{required(String.t()) => String.t() | [String.t()]}} | :error
-  def entry(tier) when tier in [:light, :heavy] do
+  def entry(tier) when tier in [:light, :medium, :heavy] do
     with raw when is_binary(raw) <-
            BotArmyLibraryRuntime.ConfigLoader.get("OLLAMA_UNCENSORED_TIERS"),
          {:ok, %{} = tiers} <- Jason.decode(raw),

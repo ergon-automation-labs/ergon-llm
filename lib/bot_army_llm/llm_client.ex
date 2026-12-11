@@ -762,8 +762,8 @@ defmodule BotArmyLlm.LlmClient do
 
   defp call_provider(:local_ollama, text, _complexity, opts) do
     with {:ok, target, opts} <- local_ollama_target(opts),
-         {:ok, completion} <- ollama_call(target.url, target.model, text, opts) do
-      {:ok, %{completion: completion, model_used: target.model}}
+         {:ok, answer} <- ollama_call(target.url, target.model, text, opts) do
+      {:ok, Map.put(answer, :model_used, target.model)}
     else
       {:error, reason} -> {:error, busy_or(reason)}
     end
@@ -840,7 +840,7 @@ defmodule BotArmyLlm.LlmClient do
   defp call_ollama(text, complexity, opts) do
     with {:ok, target} <- ollama_turn(complexity, opts) do
       case ollama_call(target.url, target.model, text, opts) do
-        {:ok, completion} -> {:ok, %{completion: completion, model_used: target.model}}
+        {:ok, answer} -> {:ok, Map.put(answer, :model_used, target.model)}
         {:error, reason} -> {:error, busy_or(reason)}
       end
     end
@@ -1072,12 +1072,7 @@ defmodule BotArmyLlm.LlmClient do
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
-        with {:ok, response} <- Jason.decode(body),
-             completion when is_binary(completion) <- get_in(response, ["message", "content"]) do
-          {:ok, completion}
-        else
-          _ -> {:error, :invalid_response_format}
-        end
+        BotArmyLlm.OllamaUsage.response(body, :native)
 
       {:ok, %HTTPoison.Response{status_code: status}} ->
         {:error, {:http_error, status}}
@@ -1107,13 +1102,7 @@ defmodule BotArmyLlm.LlmClient do
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
-        with {:ok, response} <- Jason.decode(body),
-             completion when is_binary(completion) <-
-               get_in(response, ["choices", Access.at(0), "message", "content"]) do
-          {:ok, completion}
-        else
-          _ -> {:error, :invalid_response_format}
-        end
+        BotArmyLlm.OllamaUsage.response(body, :openai)
 
       result ->
         if HttpFallback.down?(result) do
@@ -1314,8 +1303,8 @@ defmodule BotArmyLlm.LlmClient do
 
   defp call_provider_messages(:local_ollama, messages, _complexity, opts) do
     with {:ok, target, opts} <- local_ollama_target(opts),
-         {:ok, completion} <- ollama_call_messages(target.url, target.model, messages, opts) do
-      {:ok, %{completion: completion, model_used: target.model}}
+         {:ok, answer} <- ollama_call_messages(target.url, target.model, messages, opts) do
+      {:ok, Map.put(answer, :model_used, target.model)}
     else
       {:error, reason} -> {:error, busy_or(reason)}
     end
@@ -1400,7 +1389,7 @@ defmodule BotArmyLlm.LlmClient do
     # path is the one every bot and every character actually uses.
     with {:ok, target} <- ollama_turn(complexity, opts) do
       case ollama_call_messages(target.url, target.model, messages, opts) do
-        {:ok, completion} -> {:ok, %{completion: completion, model_used: target.model}}
+        {:ok, answer} -> {:ok, Map.put(answer, :model_used, target.model)}
         {:error, reason} -> {:error, busy_or(reason)}
       end
     end
@@ -1431,12 +1420,7 @@ defmodule BotArmyLlm.LlmClient do
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
-        with {:ok, response} <- Jason.decode(body),
-             completion when is_binary(completion) <- get_in(response, ["message", "content"]) do
-          {:ok, completion}
-        else
-          _ -> {:error, :invalid_response_format}
-        end
+        BotArmyLlm.OllamaUsage.response(body, :native)
 
       {:ok, %HTTPoison.Response{status_code: status}} ->
         {:error, {:http_error, status}}
@@ -1458,13 +1442,7 @@ defmodule BotArmyLlm.LlmClient do
 
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
-        with {:ok, response} <- Jason.decode(body),
-             completion when is_binary(completion) <-
-               get_in(response, ["choices", Access.at(0), "message", "content"]) do
-          {:ok, completion}
-        else
-          _ -> {:error, :invalid_response_format}
-        end
+        BotArmyLlm.OllamaUsage.response(body, :openai)
 
       result ->
         if HttpFallback.down?(result) do

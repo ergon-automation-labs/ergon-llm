@@ -281,7 +281,12 @@ defmodule BotArmyLlm.OllamaWireFormatTest do
     System.delete_env("OLLAMA_WIRE_FORMAT")
     System.put_env("OLLAMA_URL", "http://127.0.0.1:#{native_port}")
 
-    assert {:ok, %{completion: "native-reply"}} = LlmClient.complete("hello")
+    # The counts are in the body the fake daemon sends (prompt_eval_count 2, eval_count 3).
+    # They used to be parsed away, so every local call recorded 0 tokens and a tokens-per-request
+    # report had nothing to average -- the drop was silent, which is why it is asserted here and
+    # not only in OllamaUsageTest.
+    assert {:ok, %{completion: "native-reply", tokens_input: 2, tokens_output: 3}} =
+             LlmClient.complete("hello")
   after
     System.delete_env("OLLAMA_URL")
   end

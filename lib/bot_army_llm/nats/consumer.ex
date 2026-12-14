@@ -351,6 +351,37 @@ defmodule BotArmyLlm.NATS.Consumer do
   @spec subscription_subjects() :: [String.t()]
   def subscription_subjects, do: @business_subjects
 
+  # Subjects whose handler changes something shared — a GTD task, a RAG index, a
+  # skill's side effect, a dispatcher subtask. A plain subscription means *every*
+  # llm_proxy instance does the work: measured 2026-12-14, one publish to
+  # `llm.response.parse` produced two `events.llm.response.parsed` frames, one
+  # from `llm_proxy@abby-air` and one from `llm_proxy@the-chosen-legend`, and GTD
+  # turned one inbox item into two tasks. LeaderElection does not prevent this
+  # when each node's lease store is its own: both win and both subscribe as
+  # primary. A NATS queue group makes the fleet share the subject instead of
+  # multiplying it.
+  #
+  # Request/reply services are deliberately left unqueued: a caller keeps the
+  # first reply and discards the second, and queueing them would route work to
+  # whichever instance is connected rather than the one holding the model.
+  @queued_subjects [
+    "llm.response.parse",
+    "llm.rag.index",
+    "llm.skill.execute",
+    "dispatcher.subtask.intent.bot_army_llm"
+  ]
+  @queue_group "llm_workers"
+
+  @doc "The queue group a subject is shared through, or `nil` for a plain subscription."
+  @spec queue_group_for(String.t()) :: String.t() | nil
+  def queue_group_for(subject) when is_binary(subject) do
+    if subject in @queued_subjects, do: @queue_group, else: nil
+  end
+
+  @doc "The subjects this consumer shares through a queue group."
+  @spec queued_subjects() :: [String.t()]
+  def queued_subjects, do: @queued_subjects
+
   @doc "The subjects this bot advertises to the fleet registry."
   @spec advertised_subjects() :: [String.t()]
   def advertised_subjects, do: Enum.map(@subjects, & &1[:subject])
@@ -362,9 +393,15 @@ defmodule BotArmyLlm.NATS.Consumer do
 
     subs =
       Enum.reduce_while(subjects, [], fn subject, acc ->
-        case Gnat.sub(conn, self(), subject) do
+        result =
+          case queue_group_for(subject) do
+            nil -> Gnat.sub(conn, self(), subject)
+            group -> Gnat.sub(conn, self(), subject, queue_group: group)
+          end
+
+        case result do
           {:ok, sub} ->
-            Logger.info("LLM consumer subscribed to #{subject}")
+            Logger.info("LLM consumer subscribed to #{subject}#{queue_note(subject)}")
             {:cont, [sub | acc]}
 
           {:error, reason} ->
@@ -381,6 +418,13 @@ defmodule BotArmyLlm.NATS.Consumer do
         Logger.error("Failed to subscribe to all LLM topics")
         Process.send_after(self(), :reconnect, @reconnect_delay_ms)
         {:noreply, state}
+    end
+  end
+
+  defp queue_note(subject) do
+    case queue_group_for(subject) do
+      nil -> ""
+      group -> " (queue group #{group}: one instance answers)"
     end
   end
 

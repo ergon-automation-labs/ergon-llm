@@ -130,6 +130,21 @@ defmodule BotArmyLlm.NATS.Consumer do
       description: "Resume local inference immediately"
     },
     %{
+      subject: "events.llm.completion",
+      type: :publish,
+      description: "LLM completion event"
+    },
+    %{
+      subject: "events.llm.response.parsed",
+      type: :publish,
+      description: "LLM response parsed event"
+    },
+    %{
+      subject: "events.llm.error",
+      type: :publish,
+      description: "LLM error event"
+    },
+    %{
       subject: "llm.node.reserve",
       type: :request_reply,
       description:

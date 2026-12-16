@@ -198,6 +198,42 @@ a call lands on moves; the *node* does not. The gate therefore keys slots by nod
 URL no node claims is its own key. Without that, a failover would hand out a
 second slot on the one machine the gate exists to protect.
 
+## A proxy that cannot serve does not answer
+
+`llm.request.chat` and its lane subjects are request/reply services, so they are subscribed
+without a queue group: a caller keeps the first reply, and queueing them would hand the work to
+whichever instance happened to be connected rather than the one holding the model. The cost of
+that choice is that **every** `llm_proxy` receives every request and the fastest reply wins.
+
+Fastest is not a good proxy for *able*. On 2026-12-16 mini's only local node was its own
+loopback mislabelled `air`, its health view called that node gone, and it answered every
+request `{:degraded_provider, ":no_providers_available"}` in ~40 ms — ahead of air's working
+proxy, for hours. Nothing was down except the responder's ability to serve.
+
+So a proxy now asks `LlmClient.reachable?/2` before it answers a chat request, and stays silent
+when the answer is no:
+
+```elixir
+reachable?("hello", [])
+#=> false        # chain is [:ollama] and no local node will take the turn
+reachable?("hello", ollama_node: "mini")
+#=> false        # the node the caller pinned is the node that has to answer
+```
+
+The question is asked through the same chain the request would run through, so `provider:`,
+`source:` and `:uncensored` pins are honoured instead of being rerouted. It is deliberately
+one-sided: a wrong `false` silences a working proxy, a wrong `true` only means "answer as
+before" — so a health checker that is absent, busy or wedged counts as reachable, and the check
+never raises.
+
+`LLM_STAY_SILENT_WITHOUT_PROVIDER=false` restores the always-answer behaviour. That is the right
+setting for a single-node deployment, where there is no peer to defer to and a fast honest
+error beats a caller waiting out its budget.
+
+Each deferral logs one `no provider can serve <subject> here — staying silent` warning, which is
+the signal that a node has left the pool. A door that has gone quiet shows up in
+`make health-census` as a door with fewer answers, not as an error.
+
 ## See also
 
 * `docs/KNOWN_ISSUE_*` in the monorepo for the queueing incidents that motivated

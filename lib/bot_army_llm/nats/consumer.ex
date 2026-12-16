@@ -356,6 +356,9 @@ defmodule BotArmyLlm.NATS.Consumer do
     "gossip.poll.broadcast",
     "llm.army.opinion.vote",
     "bridge.narrative.refresh",
+    "events.llm.completion",
+    "events.llm.response.parsed",
+    "events.llm.error",
     # Advertised and handled since Phase 2, but never actually subscribed — the
     # dispatcher's LLM subtasks went nowhere. Inert while no dispatcher runs.
     "dispatcher.subtask.intent.bot_army_llm"

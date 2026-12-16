@@ -21,7 +21,7 @@ defmodule BotArmyLlm.NodeQueueTest do
     name = :"node_queue_test_#{System.unique_integer([:positive])}"
     Application.put_env(:bot_army_llm, :node_queue_server, name)
     {:ok, pid} = NodeQueue.start_link(Keyword.put(opts, :name, name))
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    BotArmyLlm.Test.ServerCleanup.stop_on_exit(pid)
     name
   end
 

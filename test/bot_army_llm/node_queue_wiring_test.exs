@@ -41,7 +41,7 @@ defmodule BotArmyLlm.NodeQueueWiringTest do
   defp start_queue(opts) do
     name = Application.fetch_env!(:bot_army_llm, :node_queue_server)
     {:ok, pid} = NodeQueue.start_link(Keyword.put(opts, :name, name))
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    BotArmyLlm.Test.ServerCleanup.stop_on_exit(pid)
     :ok
   end
 

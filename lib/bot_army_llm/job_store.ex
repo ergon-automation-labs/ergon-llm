@@ -20,6 +20,20 @@ defmodule BotArmyLlm.JobStore do
   bridge's `JobStore` (same `job_id`/`status`/`result` shape) so operators have one
   job protocol to learn. Losing a job means a poll reports `job_not_found` and the
   caller falls back — it never means a wrong answer.
+
+  ## A job id names the node that owns the job
+
+  `llm.job.status` has one subscriber per llm_proxy and no queue group, so *every*
+  proxy on the bus receives every poll and the fastest reply wins. A job lives in the
+  ETS table of the node that created it, so with a bare UUID the node that never saw
+  the job answers `job_not_found` — and being idle, it wins the race every time.
+
+  Measured 2026-12-16: a job accepted on air was reported `job_not_found` five times
+  out of five, each answer arriving in ~24 ms from mini's proxy; the care door and
+  every other async consumer read a live job as lost. So `new_id/0` prefixes the id
+  with the owner's node name, and a node stays silent about an id it cannot own. A
+  poller therefore hears from the owner or from nobody — never from a stranger with
+  an empty table.
   """
 
   use GenServer
@@ -34,6 +48,49 @@ defmodule BotArmyLlm.JobStore do
   @sweep_interval_ms 5 * 60 * 1_000
 
   @type status :: :pending | :completed | :failed
+
+  @doc """
+  Mints a job id that names the node that owns it: `"<node>:<uuid>"`.
+
+  The prefix is what lets every other node recognise an id it cannot know anything
+  about. See the module doc for the race this closes.
+  """
+  @spec new_id() :: String.t()
+  def new_id, do: "#{owner()}:#{UUID.uuid4()}"
+
+  @doc """
+  The node name a job id carries, or `nil` for an id minted before ids named their
+  owner (a bare UUID).
+  """
+  @spec owner(term()) :: String.t() | nil
+  def owner(job_id) when is_binary(job_id) do
+    case String.split(job_id, ":", parts: 2) do
+      [_bare] -> nil
+      [owner, _uuid] -> owner
+    end
+  end
+
+  def owner(_job_id), do: nil
+
+  @doc """
+  Whether this node could own `job_id`.
+
+  An id with no owner prefix answers `true`: only the node that minted it has it, and
+  there is no prefix to prove otherwise. Being generous with legacy ids costs one
+  wrong `job_not_found` for the hour they live; being strict would silence them
+  entirely.
+  """
+  @spec owned_here?(term()) :: boolean()
+  def owned_here?(job_id) do
+    case owner(job_id) do
+      nil -> true
+      owner -> owner == owner()
+    end
+  end
+
+  @doc "This node's name as it appears in a job id."
+  @spec owner() :: String.t()
+  def owner, do: node() |> to_string() |> String.replace(~r/[^A-Za-z0-9_.-]/, "_")
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do

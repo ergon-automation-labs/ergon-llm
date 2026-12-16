@@ -675,11 +675,17 @@ defmodule BotArmyLlm.NATS.Consumer do
     do: handle_node_status(message, reply_to)
 
   defp handle_request_reply("llm.job.status", message, reply_to) do
-    publish_reply(reply_to, job_status_response(message))
+    case job_status_response(message) do
+      :ignore -> :ok
+      body -> publish_reply(reply_to, body)
+    end
   end
 
   defp handle_request_reply("llm.job.cancel", message, reply_to) do
-    publish_reply(reply_to, job_cancel_response(message))
+    case job_cancel_response(message) do
+      :ignore -> :ok
+      body -> publish_reply(reply_to, body)
+    end
   end
 
   # A decision can take a model load, so it answers off the consumer's process.
@@ -1540,7 +1546,7 @@ defmodule BotArmyLlm.NATS.Consumer do
   """
   @spec submit_chat_job(map(), String.t(), (map(), String.t() -> map()), keyword()) :: map()
   def submit_chat_job(payload, subject, runner \\ &run_chat/2, opts \\ []) do
-    job_id = Keyword.get(opts, :job_id) || UUID.uuid4()
+    job_id = Keyword.get(opts, :job_id) || JobStore.new_id()
     request_id = Map.get(payload, "request_id", UUID.uuid4())
     response_type = Map.get(payload, "request_type", "chat")
     lane = lane_for_chat_subject(subject, payload)
@@ -1696,30 +1702,43 @@ defmodule BotArmyLlm.NATS.Consumer do
   reply shape is assertable; the private handler only publishes it.
 
   Mirrors the bridge's `bridge.job.status`: `job_id`, `status`, `result`, `error`.
+
+  Answers `:ignore` for a job id that names another node. Every llm_proxy receives every
+  poll, and this node's table cannot hold that job, so a `job_not_found` from here is not
+  an observation — it is a stranger answering a question only the owner can answer. The
+  owner replies; the stranger stays quiet. See `BotArmyLlm.JobStore`.
   """
-  @spec job_status_response(map()) :: map()
+  @spec job_status_response(map()) :: map() | :ignore
   def job_status_response(message) do
     case job_id_from(message) do
       nil ->
         %{"ok" => false, "error" => "missing_job_id"}
 
       job_id ->
-        case JobStore.get(job_id) do
-          {:error, :not_found} ->
-            %{"ok" => false, "error" => "job_not_found", "job_id" => job_id}
-
-          {:ok, job} ->
-            %{
-              "ok" => true,
-              "job_id" => job_id,
-              "status" => Atom.to_string(job.status),
-              "result" => job.result,
-              "error" => job.error,
-              "timestamp" =>
-                DateTime.from_unix!(job.updated_at, :millisecond) |> DateTime.to_iso8601()
-            }
-            |> put_queue_progress(job)
+        if JobStore.owned_here?(job_id) do
+          status_body(job_id)
+        else
+          :ignore
         end
+    end
+  end
+
+  defp status_body(job_id) do
+    case JobStore.get(job_id) do
+      {:error, :not_found} ->
+        %{"ok" => false, "error" => "job_not_found", "job_id" => job_id}
+
+      {:ok, job} ->
+        %{
+          "ok" => true,
+          "job_id" => job_id,
+          "status" => Atom.to_string(job.status),
+          "result" => job.result,
+          "error" => job.error,
+          "timestamp" =>
+            DateTime.from_unix!(job.updated_at, :millisecond) |> DateTime.to_iso8601()
+        }
+        |> put_queue_progress(job)
     end
   end
 
@@ -1749,33 +1768,43 @@ defmodule BotArmyLlm.NATS.Consumer do
   @doc """
   The `llm.job.cancel` answer: takes a job that is still waiting out of the queue and closes it.
   A job that is already running cannot be stopped, and an unknown one is reported as such.
+
+  Like `job_status_response/1`, an id naming another node is `:ignore`: this node cannot
+  cancel a job it does not hold, and saying so first would report a live job as unknown.
   """
-  @spec job_cancel_response(map(), module()) :: map()
+  @spec job_cancel_response(map(), module()) :: map() | :ignore
   def job_cancel_response(message, queue \\ BotArmyLlm.TriageQueue) do
     case job_id_from(message) do
       nil ->
         %{"ok" => false, "error" => "missing_job_id"}
 
       job_id ->
-        case safe_cancel(queue, job_id) do
-          :ok ->
-            JobStore.fail(job_id, "cancelled")
-            JobBell.ring(job_id, "failed")
-            BotArmyLlm.DurableJobs.finish(job_id, "cancelled")
-            %{"ok" => true, "job_id" => job_id, "status" => "cancelled"}
-
-          {:error, :not_waiting} ->
-            %{
-              "ok" => false,
-              "job_id" => job_id,
-              "error" => "not_waiting",
-              "message" =>
-                "The job is not waiting in the queue: it is running, finished, or unknown."
-            }
-
-          {:error, :queue_not_running} ->
-            %{"ok" => false, "job_id" => job_id, "error" => "the triage queue is not running"}
+        if JobStore.owned_here?(job_id) do
+          cancel_body(queue, job_id)
+        else
+          :ignore
         end
+    end
+  end
+
+  defp cancel_body(queue, job_id) do
+    case safe_cancel(queue, job_id) do
+      :ok ->
+        JobStore.fail(job_id, "cancelled")
+        JobBell.ring(job_id, "failed")
+        BotArmyLlm.DurableJobs.finish(job_id, "cancelled")
+        %{"ok" => true, "job_id" => job_id, "status" => "cancelled"}
+
+      {:error, :not_waiting} ->
+        %{
+          "ok" => false,
+          "job_id" => job_id,
+          "error" => "not_waiting",
+          "message" => "The job is not waiting in the queue: it is running, finished, or unknown."
+        }
+
+      {:error, :queue_not_running} ->
+        %{"ok" => false, "job_id" => job_id, "error" => "the triage queue is not running"}
     end
   end
 

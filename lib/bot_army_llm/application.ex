@@ -37,6 +37,7 @@ defmodule BotArmyLlm.Application do
         {BotArmyLlm.CircuitBreaker, :local_ollama},
         {BotArmyLlm.CircuitBreaker, :blackbox},
         {BotArmyLlm.CircuitBreaker, :openrouter},
+        {BotArmyLlm.CircuitBreaker, :handheld},
         {BotArmyLlm.CircuitBreaker, :anthropic},
         # Clef decision models (llm.decide), one breaker per where
         {BotArmyLlm.CircuitBreaker, :clef_local},

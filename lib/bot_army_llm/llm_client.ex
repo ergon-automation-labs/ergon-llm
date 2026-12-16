@@ -296,8 +296,8 @@ defmodule BotArmyLlm.LlmClient do
           "routing embed to local-only providers"
         )
 
-        # Local only - filter to just ollama_embed
-        Enum.filter(chain, fn p -> p == :ollama_embed end)
+        # Local only - keep the local providers (our own Ollama and handheld hosts)
+        Enum.filter(chain, fn p -> p in [:ollama_embed, :handheld_embed] end)
       end
 
     Logger.debug("Embed routing: providers=#{inspect(providers)}, safety_checked=true")
@@ -605,6 +605,7 @@ defmodule BotArmyLlm.LlmClient do
     |> Enum.map(fn
       "ollama" -> :ollama_embed
       "openrouter" -> :openrouter_embed
+      "handheld" -> :handheld_embed
       unknown -> raise ArgumentError, "Unknown embed provider: #{unknown}"
     end)
   end
@@ -1940,12 +1941,14 @@ defmodule BotArmyLlm.LlmClient do
     model_for_call =
       case provider do
         :ollama_embed -> ollama_model
+        :handheld_embed -> ollama_model
         :openrouter_embed -> openrouter_model
       end
 
     cb_provider =
       case provider do
         :ollama_embed -> :ollama
+        :handheld_embed -> :handheld
         :openrouter_embed -> :openrouter
       end
 
@@ -1979,6 +1982,13 @@ defmodule BotArmyLlm.LlmClient do
 
       {:error, reason} ->
         {:error, {:ollama_unavailable, reason}}
+    end
+  end
+
+  defp call_embed_provider(:handheld_embed, text, model) do
+    case BotArmyLlm.EmbeddingConfig.handheld_embed_url() do
+      nil -> {:error, :provider_not_configured}
+      url -> handheld_embed_call(url, model, text)
     end
   end
 
@@ -2031,6 +2041,34 @@ defmodule BotArmyLlm.LlmClient do
     do: {:ok, embedding}
 
   defp extract_ollama_embedding(_), do: {:error, :invalid_response_format}
+
+  # Handheld llama-server (`--embedding --pooling mean`) speaks OpenAI /v1/embeddings.
+  defp handheld_embed_call(url, model, text) do
+    endpoint = "#{url}/v1/embeddings"
+    headers = [{"Content-Type", "application/json"}]
+    timeout_ms = BotArmyLlm.EmbeddingConfig.handheld_embed_timeout_ms()
+
+    payload = Jason.encode!(%{"model" => model, "input" => text})
+
+    case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
+      {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
+        case Jason.decode(body) do
+          {:ok, %{"data" => [%{"embedding" => embedding} | _]}} when is_list(embedding) ->
+            {:ok, %{embedding: embedding}}
+
+          _ ->
+            {:error, :invalid_response_format}
+        end
+
+      {:ok, %HTTPoison.Response{status_code: status}} ->
+        {:error, {:http_error, status}}
+
+      {:error, reason} ->
+        {:error, {:connection_error, reason}}
+    end
+  rescue
+    _ -> {:error, :request_failed}
+  end
 
   defp openrouter_embed_call(api_key, model, text) do
     url = EmbeddingConfig.openrouter_embeddings_url()

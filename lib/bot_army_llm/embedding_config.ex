@@ -60,6 +60,23 @@ defmodule BotArmyLlm.EmbeddingConfig do
     parse_timeout_ms(BotArmyLlm.Config.get("OPENROUTER_EMBED_TIMEOUT_MS"), 30_000)
   end
 
+  @doc """
+  Base URL of a handheld `llama-server --embedding` (OpenAI-compatible `/v1/embeddings`),
+  e.g. `http://100.73.149.104:8091`. Unset means the handheld provider is unavailable.
+  """
+  def handheld_embed_url do
+    case BotArmyLlm.Config.get("BOT_ARMY_LLM_HANDHELD_EMBED_URL") do
+      nil -> nil
+      "" -> nil
+      url -> String.trim_trailing(url, "/")
+    end
+  end
+
+  @doc "HTTP timeout (ms) for a handheld embeddings request."
+  def handheld_embed_timeout_ms do
+    parse_timeout_ms(BotArmyLlm.Config.get("BOT_ARMY_LLM_HANDHELD_EMBED_TIMEOUT_MS"), 60_000)
+  end
+
   defp parse_timeout_ms(nil, default), do: default
 
   defp parse_timeout_ms(value, default) do

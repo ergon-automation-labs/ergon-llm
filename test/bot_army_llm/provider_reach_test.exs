@@ -87,6 +87,13 @@ defmodule BotArmyLlm.ProviderReachTest do
     test "a cloud provider with a closed breaker can serve even when local is down" do
       given([:ollama, :openrouter], Down)
 
+      # Another test in this VM may have tripped the breaker on its way past; a closed one is
+      # the state this test is about.
+      Enum.each(
+        [:openrouter, :blackbox, :anthropic, :ollama, :ollama_cloud],
+        &BotArmyLlm.CircuitBreaker.reset/1
+      )
+
       assert LlmClient.reachable?("hello", []),
              "silencing a proxy that could have answered through the cloud would be worse " <>
                "than the bug it replaces"

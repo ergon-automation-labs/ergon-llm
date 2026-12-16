@@ -12,7 +12,10 @@ defmodule BotArmyLlm.Application do
   require Logger
 
   @env Mix.env()
-  @version Mix.Project.config()[:version]
+
+  # Read at runtime, not compile time: a compile-time Mix.Project.config() value can be
+  # stale after a version bump, and the health reply and registry would report it.
+  defp version, do: to_string(Application.spec(:bot_army_llm, :vsn))
 
   @impl true
   def start(_type, _args) do
@@ -175,7 +178,7 @@ defmodule BotArmyLlm.Application do
       children ++
         [
           {BotArmyLibraryRuntime.Health.Responder,
-           [bot_name: :llm, repo: BotArmyLlm.Repo, version: @version]}
+           [bot_name: :llm, repo: BotArmyLlm.Repo, version: version()]}
         ]
     end
   end

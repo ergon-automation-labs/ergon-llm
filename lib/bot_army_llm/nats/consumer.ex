@@ -52,7 +52,6 @@ defmodule BotArmyLlm.NATS.Consumer do
   alias BotArmyLibraryRuntime.NATS.Connection
 
   @reconnect_delay_ms 5000
-  @version Mix.Project.config()[:version]
   @registry_heartbeat_ms 20_000
   @pi_go_llm_lane_subjects [
     "pi-go.llm.request.chat.urgent",
@@ -438,7 +437,13 @@ defmodule BotArmyLlm.NATS.Consumer do
         "standby"
       end
 
-    BotArmyLibraryRuntime.Registry.register("llm", @subjects, @version, deployment_status)
+    BotArmyLibraryRuntime.Registry.register(
+      "llm",
+      @subjects,
+      to_string(Application.spec(:bot_army_llm, :vsn)),
+      deployment_status
+    )
+
     Process.send_after(self(), :registry_heartbeat, @registry_heartbeat_ms)
     state
   end

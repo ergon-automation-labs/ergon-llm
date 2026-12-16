@@ -168,16 +168,7 @@ defmodule BotArmyLlm.LlmClient do
     {routed_model, _source} = RoutingEngine.route(capability, Keyword.get(opts, :model))
 
     # Check for sensitive data before routing
-    providers =
-      if SafetyClassifier.safe_for_cloud?(text) or allow_cloud_when_sensitive do
-        provider_chain(complexity)
-      else
-        SafetyClassifier.log_decision(:contains_sensitive, "routing to local-only providers")
-        # Local only
-        [:ollama]
-      end
-      |> apply_source(opts)
-      |> drop_failed_providers(opts)
+    providers = chain_for(text, complexity, opts, allow_cloud_when_sensitive)
 
     Logger.debug(
       "LLM routing: complexity=#{complexity}, routed_model=#{routed_model}, chain=#{inspect(providers)}, safety_checked=true"
@@ -192,6 +183,80 @@ defmodule BotArmyLlm.LlmClient do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  @doc """
+  Whether any provider in this request's chain could serve it *here and now*.
+
+  Two `llm_proxy` nodes subscribe to every chat subject with no queue group, so whichever
+  answers first speaks for the fleet. A node whose local Ollama is unusable and whose cloud
+  breakers are open cannot serve, but it can still win that race — it fails in ~40 ms, and on
+  2026-12-16 `mini` answered every request `{:degraded_provider, ":no_providers_available"}`
+  ahead of `air`'s working proxy. Callers use this to stay silent instead, so that the node
+  that *can* serve is the one that answers.
+
+  The chain is built by `chain_for/4` — the same function `complete/2` routes through — so a
+  provider pinned by `provider:`, `source:` or `:uncensored` is judged by its own rules and a
+  pin that cannot be honoured here is not reachable rather than silently rerouted.
+
+  Deliberately one-sided: **a wrong `false` silences a working proxy, a wrong `true` only
+  means "serve as before"**. So a chain step that cannot be judged (a health checker that is
+  not running, a breaker that cannot be asked) counts as reachable, and the whole check
+  answers `true` rather than raising.
+  """
+  @spec reachable?(String.t(), keyword()) :: boolean()
+  def reachable?(text, opts \\ []) when is_binary(text) do
+    text = BotArmyLlm.ReasoningScaffold.wrap(text, opts)
+    complexity = request_complexity(ComplexityScorer.score(text), opts)
+    allow_cloud_when_sensitive = Keyword.get(opts, :allow_cloud_when_sensitive, false)
+
+    case chain_for(text, complexity, opts, allow_cloud_when_sensitive) do
+      {:error, _refused} ->
+        false
+
+      providers when is_list(providers) ->
+        Enum.any?(providers, &reachable_provider?(&1, complexity, opts))
+    end
+  catch
+    # "I cannot tell whether I can serve" is not the claim "I cannot serve". The first must not
+    # silence a proxy that would have answered.
+    _kind, _reason -> true
+  end
+
+  defp reachable_provider?(provider, complexity, opts) do
+    key = breaker_key(provider, complexity, opts)
+
+    BotArmyLlm.CircuitBreaker.allow?(key) == :ok and
+      provider_answers_here?(provider, complexity, opts)
+  end
+
+  # A cloud provider is reachable when its circuit breaker would let it try. Its liveness is a
+  # remote fact, and the breaker is exactly the local memory of it.
+  defp provider_answers_here?(provider, _complexity, _opts)
+       when provider not in [:ollama, :local_ollama],
+       do: true
+
+  # Local Ollama is the one step whose answer is a local fact: which node would take the work.
+  # The breaker does not know a node is unplugged, and `complete/2` finds out by asking
+  # `best_ollama_node/1,2` — so does this.
+  defp provider_answers_here?(_provider, complexity, opts) do
+    asked =
+      case Keyword.get(opts, :ollama_node) do
+        node when is_binary(node) and node != "" ->
+          health_checker_module().best_ollama_node(complexity, node)
+
+        _ ->
+          health_checker_module().best_ollama_node(complexity)
+      end
+
+    # "Nobody answered the question" is not the answer "no node can serve". A checker that is
+    # absent, busy or wedged belongs on the reachable side, where the only cost is answering
+    # as before.
+    case asked do
+      {:ok, _url_model} -> true
+      {:error, reason} when reason in [:health_checker_not_running, :health_checker_busy] -> true
+      _ -> false
     end
   end
 
@@ -648,6 +713,18 @@ defmodule BotArmyLlm.LlmClient do
   end
 
   # Chain traversal
+
+  defp chain_for(text, complexity, opts, allow_cloud_when_sensitive) do
+    if SafetyClassifier.safe_for_cloud?(text) or allow_cloud_when_sensitive do
+      provider_chain(complexity)
+    else
+      SafetyClassifier.log_decision(:contains_sensitive, "routing to local-only providers")
+      # Local only
+      [:ollama]
+    end
+    |> apply_source(opts)
+    |> drop_failed_providers(opts)
+  end
 
   defp try_providers({:error, _reason} = refused, _text, _complexity, _opts), do: refused
 

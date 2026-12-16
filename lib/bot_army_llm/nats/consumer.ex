@@ -1326,11 +1326,73 @@ defmodule BotArmyLlm.NATS.Consumer do
       prompt_for_chat(payload) == :missing ->
         publish_reply(reply_to, missing_prompt_reply(payload))
 
+      not serve_here?(payload, subject) ->
+        :deferred
+
       true ->
         case prepare_chat(payload) do
           {:ok, payload, runner} -> dispatch_chat(payload, runner, subject, reply_to, wire)
           {:refuse, reply} -> publish_reply(reply_to, reply)
         end
+    end
+  end
+
+  @doc """
+  Whether this proxy has any provider that could serve `payload` here and now.
+
+  Every `llm_proxy` subscribes to every chat subject with no queue group (`llm.request.chat`,
+  `pi-go.llm.request.chat*`, the lane subjects), so whichever node replies first speaks for
+  the fleet. On 2026-12-16 `mini` had no healthy Ollama node — its pillar renders
+  `OLLAMA_URL = http://127.0.0.1:11434` and an empty `OLLAMA_MINI_URL`, so it probed its own
+  loopback as if it were `air` — and answered every request
+  `{:degraded_provider, ":no_providers_available"}` in ~40 ms, always ahead of `air`'s working
+  proxy. The fleet's LLM traffic failed for hours over a machine that was up and answering.
+
+  So a proxy that cannot serve does not answer: silence is what lets the node that can answer
+  win. The trade is deliberate and small — when *no* node can serve, the caller now waits out
+  its own budget instead of being told in 40 ms, and no caller can be lied to about a request
+  a peer would have completed.
+
+  `LLM_STAY_SILENT_WITHOUT_PROVIDER=false` restores the old always-answer behaviour, which is
+  right for a single-node deployment where there is no peer to defer to.
+  """
+  @spec serve_here?(map(), String.t()) :: boolean()
+  def serve_here?(payload, subject) when is_map(payload) do
+    if stay_silent_without_provider?() do
+      lane = lane_for_chat_subject(subject, payload)
+
+      prompt =
+        case prompt_for_chat(payload) do
+          {:ok, text} -> text
+          :missing -> ""
+        end
+
+      opts =
+        payload
+        |> chat_opts(lane)
+        |> Keyword.merge(
+          failed_provider_chat_opts(payload, Map.get(payload, "prompt_context", %{}))
+        )
+
+      if BotArmyLlm.LlmClient.reachable?(prompt, opts) do
+        true
+      else
+        Logger.warning(
+          "llm_proxy #{node()}: no provider can serve #{subject} here — staying silent " <>
+            "so that the node that can serve is the one that answers"
+        )
+
+        false
+      end
+    else
+      true
+    end
+  end
+
+  defp stay_silent_without_provider? do
+    case BotArmyLlm.Config.get("LLM_STAY_SILENT_WITHOUT_PROVIDER") do
+      value when value in ["false", "0", "no", "off", false] -> false
+      _ -> true
     end
   end
 

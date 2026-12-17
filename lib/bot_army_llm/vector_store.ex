@@ -109,15 +109,7 @@ defmodule BotArmyLlm.VectorStore do
         do: where(query, [e], e.source == ^source),
         else: query
 
-    case repo().all(query) do
-      results when is_list(results) ->
-        Logger.debug("Found #{length(results)} similar documents")
-        {:ok, results}
-
-      {:error, reason} ->
-        Logger.error("Search failed: #{inspect(reason)}")
-        {:error, reason}
-    end
+    read(query, "Search")
   end
 
   @doc """
@@ -158,17 +150,38 @@ defmodule BotArmyLlm.VectorStore do
         }
       )
 
-    case repo().all(query) do
-      results when is_list(results) ->
-        {:ok, results}
-
-      {:error, reason} ->
-        Logger.error("List by type failed: #{inspect(reason)}")
-        {:error, reason}
-    end
+    read(query, "List by type")
   end
 
   def list_by_type(_), do: {:error, :invalid_document_type}
+
+  # `Repo.all/2` raises on a database error — Ecto's convention, and what
+  # CircuitBreakerRepo.guard_raw deliberately preserves so migrations keep working.
+  # A caller in a GenServer is not a migration: on 2026-12-17 a search against a
+  # repo without the pgvector types module raised `Postgrex.QueryError` ("type
+  # `vector` can not be handled by Postgrex.DefaultTypes") straight through
+  # `llm.rag.search` and killed the whole NATS consumer, which then dropped every
+  # subject it served, chat included, until it restarted. A failed read is a
+  # failed read; it is never a reason to stop answering the bus.
+  defp read(query, label) do
+    case repo().all(query) do
+      results when is_list(results) ->
+        Logger.debug("#{label}: #{length(results)} rows")
+        {:ok, results}
+
+      {:error, reason} ->
+        Logger.error("#{label} failed: #{inspect(reason)}")
+        {:error, reason}
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError, DBConnection.EncodeError] ->
+      Logger.error("#{label} failed: #{Exception.message(error)}")
+      {:error, {:database_error, Exception.message(error)}}
+
+    error ->
+      Logger.error("#{label} failed unexpectedly: #{Exception.message(error)}")
+      {:error, {:database_error, Exception.message(error)}}
+  end
 
   # Callbacks
 

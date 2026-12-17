@@ -16,7 +16,12 @@ if config_env() != :test do
   config :bot_army_llm,
          BotArmyLlm.Repo,
          Keyword.merge(
-           [priv: "priv/repo"],
+           # `types: Pgvector.PostgresTypes` is what teaches Postgrex to decode the
+           # `vector` column the embeddings table is built on. Without it every
+           # statement that mentions the column fails with "type `vector` can not be
+           # handled by the types module Postgrex.DefaultTypes" — measured on air
+           # 2026-12-17, which meant RAG never served a single row in production.
+           [priv: "priv/repo", types: Pgvector.PostgresTypes],
            Keyword.put(db_config, :pool_size, RuntimeDbConfig.pool_size("BOT_ARMY_LLM", 5))
          )
 end

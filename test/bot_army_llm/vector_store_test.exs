@@ -21,7 +21,10 @@ defmodule BotArmyLlm.VectorStoreTestRepoMock do
   def all(_query) do
     # Mock implementation - return empty list by default
     # Tests can override this with Process.put if needed
-    Process.get({:vector_store_test, :all_results}, [])
+    case Process.get({:vector_store_test, :all_raises}) do
+      nil -> Process.get({:vector_store_test, :all_results}, [])
+      exception -> raise exception
+    end
   end
 
   def delete_all(_query) do
@@ -224,6 +227,29 @@ defmodule BotArmyLlm.VectorStoreTest do
 
     test "returns error for invalid type" do
       {:error, :invalid_document_type} = VectorStore.list_by_type(nil)
+    end
+  end
+
+  describe "a database that raises does not take the caller down" do
+    # Regression: on 2026-12-17 air's repo had no pgvector types module, so
+    # `Repo.all/2` raised `Postgrex.QueryError` ("type `vector` can not be handled")
+    # through `llm.rag.search` and killed the NATS consumer — which then stopped
+    # answering every subject it served, chat included. `Repo.all/2` raises by Ecto
+    # convention, so the guard has to live here, not in the handler.
+    test "search/2 returns an error tuple instead of raising" do
+      Process.put(
+        {:vector_store_test, :all_raises},
+        %Postgrex.QueryError{message: "type `vector` can not be handled by Postgrex.DefaultTypes"}
+      )
+
+      assert {:error, {:database_error, message}} = VectorStore.search(create_test_vector())
+      assert message =~ "vector"
+    end
+
+    test "list_by_type/1 returns an error tuple instead of raising" do
+      Process.put({:vector_store_test, :all_raises}, %RuntimeError{message: "boom"})
+
+      assert {:error, {:database_error, "boom"}} = VectorStore.list_by_type("note")
     end
   end
 

@@ -31,6 +31,7 @@ defmodule BotArmyLlm.Application do
 
         # Circuit breaker registry for per-provider failure tracking
         {Registry, keys: :unique, name: BotArmyLlm.CircuitBreakerRegistry},
+        {DynamicSupervisor, name: BotArmyLlm.CircuitBreakerSupervisor, strategy: :one_for_one},
 
         # Circuit breakers for each LLM provider
         {BotArmyLlm.CircuitBreaker, :ollama},

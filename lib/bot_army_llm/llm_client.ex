@@ -2093,14 +2093,33 @@ defmodule BotArmyLlm.LlmClient do
     last_error || {:error, :no_handheld_hosts}
   end
 
-  defp handheld_embed_pool([url | rest], model, text, _last_error) do
-    case handheld_embed_call(url, model, text) do
-      {:ok, result} ->
-        {:ok, result}
+  # Each host has its own breaker. The pool's `:handheld` breaker sees the pool succeed
+  # whenever any host answers, so without these a slept Deck behind a live Nova was asked
+  # on every rotation turn and its connect timeout paid each time (2026-12-17).
+  defp handheld_embed_pool([url | rest], model, text, last_error) do
+    key = "handheld_host:" <> url
+    BotArmyLlm.CircuitBreaker.ensure_started(key)
 
-      {:error, reason} ->
-        Logger.debug("Handheld embed host #{url} failed: #{inspect(reason)}")
-        handheld_embed_pool(rest, model, text, {:error, reason})
+    case BotArmyLlm.CircuitBreaker.allow?(key) do
+      :ok ->
+        case handheld_embed_call(url, model, text) do
+          {:ok, result} ->
+            BotArmyLlm.CircuitBreaker.record_success(key)
+            {:ok, result}
+
+          {:error, reason} ->
+            BotArmyLlm.CircuitBreaker.record_failure(key)
+            Logger.debug("Handheld embed host #{url} failed: #{inspect(reason)}")
+            handheld_embed_pool(rest, model, text, {:error, reason})
+        end
+
+      {:open, _retry_after_ms} ->
+        handheld_embed_pool(
+          rest,
+          model,
+          text,
+          last_error || {:error, {:handheld_host_benched, url}}
+        )
     end
   end
 

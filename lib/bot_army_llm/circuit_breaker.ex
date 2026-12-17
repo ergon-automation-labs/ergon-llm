@@ -43,6 +43,27 @@ defmodule BotArmyLlm.CircuitBreaker do
     GenServer.start_link(__MODULE__, provider, name: via(provider))
   end
 
+  @doc """
+  Start the breaker for a key that only exists at runtime (one per handheld host URL),
+  or leave the running one alone. Fails open, like `allow?/1`.
+  """
+  def ensure_started(provider) do
+    case Registry.lookup(BotArmyLlm.CircuitBreakerRegistry, provider) do
+      [_ | _] ->
+        :ok
+
+      [] ->
+        _ =
+          DynamicSupervisor.start_child(BotArmyLlm.CircuitBreakerSupervisor, child_spec(provider))
+
+        :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   defp via(provider) do
     {:via, Registry, {BotArmyLlm.CircuitBreakerRegistry, provider}}
   end

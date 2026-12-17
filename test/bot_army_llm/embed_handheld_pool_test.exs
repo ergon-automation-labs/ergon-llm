@@ -31,12 +31,16 @@ defmodule BotArmyLlm.EmbedHandheldPoolTest do
     def call(conn, opts) do
       send(opts[:test_pid], {:hit, opts[:name]})
 
-      conn
-      |> put_resp_content_type("application/json")
-      |> send_resp(
-        200,
-        Jason.encode!(%{"data" => [%{"embedding" => [0.25, 0.5, 0.75]}]})
-      )
+      if opts[:dead] do
+        send_resp(conn, 503, "asleep")
+      else
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(
+          200,
+          Jason.encode!(%{"data" => [%{"embedding" => [0.25, 0.5, 0.75]}]})
+        )
+      end
     end
   end
 
@@ -55,12 +59,12 @@ defmodule BotArmyLlm.EmbedHandheldPoolTest do
     :ok
   end
 
-  defp start_host(name) do
+  defp start_host(name, opts \\ []) do
     port = free_port()
 
     {:ok, pid} =
       Bandit.start_link(
-        plug: {CountingPlug, [name: name, test_pid: self()]},
+        plug: {CountingPlug, [name: name, test_pid: self(), dead: opts[:dead]]},
         port: port,
         startup_log: false
       )
@@ -165,6 +169,25 @@ defmodule BotArmyLlm.EmbedHandheldPoolTest do
     assert length(embedding) == 768
     assert ms < 5_000, "took #{ms} ms: the hang was not capped by the connect timeout"
     IO.puts("  hung first host, answered in #{ms} ms")
+  end
+
+  test "a dead host behind a live spare is benched by its own breaker, not retried every turn" do
+    deck = start_host(:deck, dead: true)
+    nova = start_host(:nova)
+
+    System.put_env("BOT_ARMY_LLM_HANDHELD_EMBED_URL", "#{deck},#{nova}")
+    LlmClient.reset_handheld_rotation()
+
+    for i <- 1..40 do
+      assert {:ok, _} = LlmClient.embed("dead deck #{i}", "nomic-embed-text")
+    end
+
+    # The pool's own breaker sees every request succeed, so before per-host breakers the
+    # dead host was asked on every other turn (20 of 40) and its connect timeout paid each time.
+    assert drain_hits(:deck) == 5
+    assert drain_hits(:nova) == 40
+    assert BotArmyLlm.CircuitBreaker.get_state("handheld_host:#{deck}").state == :open
+    assert BotArmyLlm.CircuitBreaker.get_state(:handheld).state == :closed
   end
 
   test "the pool does not leak into the provider chain: a single URL still parses to one host" do

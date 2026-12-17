@@ -1986,9 +1986,9 @@ defmodule BotArmyLlm.LlmClient do
   end
 
   defp call_embed_provider(:handheld_embed, text, model) do
-    case BotArmyLlm.EmbeddingConfig.handheld_embed_url() do
-      nil -> {:error, :provider_not_configured}
-      url -> handheld_embed_call(url, model, text)
+    case BotArmyLlm.EmbeddingConfig.handheld_embed_urls() do
+      [] -> {:error, :provider_not_configured}
+      urls -> handheld_embed_pool(rotate_handheld(urls), model, text, nil)
     end
   end
 
@@ -2043,14 +2043,54 @@ defmodule BotArmyLlm.LlmClient do
   defp extract_ollama_embedding(_), do: {:error, :invalid_response_format}
 
   # Handheld llama-server (`--embedding --pooling mean`) speaks OpenAI /v1/embeddings.
+  #
+  # The pool is ordered by preference and every host after the first is a fallback:
+  # a dead or sleeping host costs `handheld_connect_timeout_ms`, not the whole
+  # embedding timeout, and the next host answers. This is what lets the Steam Deck be
+  # the fast first choice and the Nova be spare capacity with no failover logic above.
+  defp handheld_embed_pool([], _model, _text, last_error) do
+    last_error || {:error, :no_handheld_hosts}
+  end
+
+  defp handheld_embed_pool([url | rest], model, text, _last_error) do
+    case handheld_embed_call(url, model, text) do
+      {:ok, result} ->
+        {:ok, result}
+
+      {:error, reason} ->
+        Logger.debug("Handheld embed host #{url} failed: #{inspect(reason)}")
+        handheld_embed_pool(rest, model, text, {:error, reason})
+    end
+  end
+
+  # Rotation, not load measurement: the hosts are not instrumented and this client
+  # has no queue depth to read, so any "least loaded" claim here would be invented.
+  # A counter is enough to stop one host from sitting idle the whole day.
+  defp rotate_handheld([_] = urls), do: urls
+
+  defp rotate_handheld(urls) do
+    case BotArmyLlm.EmbeddingConfig.handheld_routing() do
+      :failover ->
+        urls
+
+      :rotate ->
+        offset = rem(:erlang.unique_integer([:positive]), length(urls))
+        Enum.drop(urls, offset) ++ Enum.take(urls, offset)
+    end
+  end
+
   defp handheld_embed_call(url, model, text) do
     endpoint = "#{url}/v1/embeddings"
     headers = [{"Content-Type", "application/json"}]
     timeout_ms = BotArmyLlm.EmbeddingConfig.handheld_embed_timeout_ms()
+    connect_timeout_ms = BotArmyLlm.EmbeddingConfig.handheld_connect_timeout_ms()
 
     payload = Jason.encode!(%{"model" => model, "input" => text})
 
-    case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
+    case HTTPoison.post(endpoint, payload, headers,
+           recv_timeout: timeout_ms,
+           timeout: connect_timeout_ms
+         ) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
         case Jason.decode(body) do
           {:ok, %{"data" => [%{"embedding" => embedding} | _]}} when is_list(embedding) ->

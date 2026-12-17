@@ -7,12 +7,21 @@ defmodule BotArmyLlm.RerankRagTest.Recorder do
   use Agent
 
   def start do
-    Agent.start_link(
-      fn ->
-        %{pid: nil, search_opts: nil, rerank_calls: [], rerank_response: {:ok, []}, rows: []}
-      end,
-      name: __MODULE__
-    )
+    # Idempotent on purpose: a previous test's agent can outlive its test process
+    # (the stubs hold it by name), and `{:error, {:already_started, _}}` failing a
+    # setup is a test-harness complaint, not a symptom. Reset the state instead.
+    case Agent.start_link(fn -> initial() end, name: __MODULE__) do
+      {:ok, pid} ->
+        {:ok, pid}
+
+      {:error, {:already_started, pid}} ->
+        Agent.update(__MODULE__, fn _ -> initial() end)
+        {:ok, pid}
+    end
+  end
+
+  defp initial do
+    %{pid: nil, search_opts: nil, rerank_calls: [], rerank_response: {:ok, []}, rows: []}
   end
 
   def put(key, value), do: Agent.update(__MODULE__, &Map.put(&1, key, value))

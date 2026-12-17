@@ -2053,10 +2053,13 @@ defmodule BotArmyLlm.LlmClient do
         "input" => text
       })
 
+    started = System.monotonic_time(:millisecond)
+
     case HTTPoison.post(endpoint, payload, headers, recv_timeout: timeout_ms, timeout: timeout_ms) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
         with {:ok, response} <- Jason.decode(body),
              {:ok, embedding} <- extract_ollama_embedding(response) do
+          count_work(url, "embed", 1, response["prompt_eval_count"], started)
           {:ok, %{embedding: embedding}}
         else
           _ -> {:error, :invalid_response_format}
@@ -2181,6 +2184,7 @@ defmodule BotArmyLlm.LlmClient do
     connect_timeout_ms = BotArmyLlm.EmbeddingConfig.handheld_connect_timeout_ms()
 
     payload = Jason.encode!(%{"model" => model, "input" => text})
+    started = System.monotonic_time(:millisecond)
 
     case HTTPoison.post(endpoint, payload, headers,
            recv_timeout: timeout_ms,
@@ -2188,7 +2192,9 @@ defmodule BotArmyLlm.LlmClient do
          ) do
       {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
         case Jason.decode(body) do
-          {:ok, %{"data" => [%{"embedding" => embedding} | _]}} when is_list(embedding) ->
+          {:ok, %{"data" => [%{"embedding" => embedding} | _]} = response}
+          when is_list(embedding) ->
+            count_work(url, "embed", 1, get_in(response, ["usage", "prompt_tokens"]), started)
             {:ok, %{embedding: embedding}}
 
           _ ->
@@ -2234,6 +2240,7 @@ defmodule BotArmyLlm.LlmClient do
                 "#{System.monotonic_time(:millisecond) - start_time}ms"
             )
 
+            count_work(url, "rerank", length(documents), rerank_tokens(body), start_time)
             {:ok, ranked}
 
           {:error, reason} ->
@@ -2261,6 +2268,24 @@ defmodule BotArmyLlm.LlmClient do
       {:ok, _} -> {:error, :invalid_response_format}
       {:error, _} -> {:error, :invalid_response_format}
     end
+  end
+
+  defp rerank_tokens(body) do
+    case Jason.decode(body) do
+      {:ok, %{"usage" => %{"prompt_tokens" => n}}} when is_integer(n) -> n
+      {:ok, %{"usage" => %{"total_tokens" => n}}} when is_integer(n) -> n
+      _ -> nil
+    end
+  end
+
+  defp count_work(url, kind, items, tokens, started_ms) do
+    BotArmyLlm.Contribution.record(
+      url,
+      kind,
+      items,
+      tokens,
+      System.monotonic_time(:millisecond) - started_ms
+    )
   end
 
   defp to_ranking(results) do
@@ -2301,6 +2326,8 @@ defmodule BotArmyLlm.LlmClient do
         "input" => text
       })
 
+    started = System.monotonic_time(:millisecond)
+
     case HTTPoison.post(
            url,
            payload,
@@ -2312,6 +2339,7 @@ defmodule BotArmyLlm.LlmClient do
         with {:ok, response} <- Jason.decode(body),
              embedding when is_list(embedding) <-
                get_in(response, ["data", Access.at(0), "embedding"]) do
+          count_work(url, "embed", 1, get_in(response, ["usage", "prompt_tokens"]), started)
           {:ok, %{embedding: embedding}}
         else
           _ -> {:error, :invalid_response_format}

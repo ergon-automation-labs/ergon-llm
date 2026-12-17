@@ -113,6 +113,12 @@ defmodule BotArmyLlm.NATS.Consumer do
     },
     %{subject: "llm.usage.query", type: :request_reply, description: "Query token usage"},
     %{subject: "llm.metrics.get", type: :request_reply, description: "Get metrics"},
+    %{
+      subject: "llm.contribution.get",
+      type: :request_reply,
+      description:
+        "Work each host served (embed/rerank: requests, items, tokens, busy_ms) over the last N days"
+    },
     %{subject: "llm.queue.status", type: :request_reply, description: "Get queue status"},
     %{
       subject: "llm.capacity.status",
@@ -338,6 +344,7 @@ defmodule BotArmyLlm.NATS.Consumer do
     "llm.skill.execute",
     "llm.usage.query",
     "llm.metrics.get",
+    "llm.contribution.get",
     "llm.queue.status",
     "llm.capacity.status",
     "llm.capacity.pause",
@@ -678,6 +685,9 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   defp handle_request_reply("llm.queue.status", message, reply_to),
     do: handle_queue_status(message, reply_to)
+
+  defp handle_request_reply("llm.contribution.get", message, reply_to),
+    do: handle_contribution_get(message, reply_to)
 
   defp handle_request_reply("llm.capacity.status", message, reply_to),
     do: handle_capacity_status(message, reply_to)
@@ -1119,6 +1129,44 @@ defmodule BotArmyLlm.NATS.Consumer do
 
   defp triage_value(v) when is_atom(v) and not is_boolean(v) and not is_nil(v), do: to_string(v)
   defp triage_value(v), do: v
+
+  defp handle_contribution_get(message, reply_to) do
+    payload = message["payload"] || message
+    days = contribution_days(payload["days"])
+
+    reply =
+      try do
+        %{since: since, until: until, counting_since: first, rows: rows} =
+          BotArmyLlm.Contribution.totals(days)
+
+        %{
+          "ok" => true,
+          "days" => days,
+          "since" => Date.to_iso8601(since),
+          "until" => Date.to_iso8601(until),
+          "counting_since" => first && Date.to_iso8601(first),
+          "hosts" => Enum.map(rows, &Map.new(&1, fn {k, v} -> {Atom.to_string(k), v} end))
+        }
+      rescue
+        error ->
+          Logger.error("Contribution query failed: #{Exception.message(error)}")
+          %{"ok" => false, "error" => "contribution query failed"}
+      end
+
+    publish_reply(
+      reply_to,
+      Map.merge(reply, %{
+        "event" => "llm.contribution.response",
+        "event_id" => message["event_id"],
+        "timestamp" => DateTime.utc_now() |> DateTime.to_iso8601(),
+        "source" => "bot_army_llm",
+        "schema_version" => "1.0"
+      })
+    )
+  end
+
+  defp contribution_days(n) when is_integer(n) and n in 1..365, do: n
+  defp contribution_days(_), do: 7
 
   defp handle_capacity_status(message, reply_to) do
     publish_reply(

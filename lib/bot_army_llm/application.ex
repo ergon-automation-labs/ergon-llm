@@ -63,6 +63,9 @@ defmodule BotArmyLlm.Application do
         # Metrics collection (in-memory counters and percentiles)
         {BotArmyLlm.Metrics, []},
 
+        # Per-host work counts (embed/rerank), flushed to llm_contributions each minute
+        BotArmyLlm.Contribution,
+
         # Nova narrative cache (in-memory, per-task caching for story generation)
         {BotArmyLlm.Services.NarrativeCache, []},
 
@@ -188,7 +191,7 @@ defmodule BotArmyLlm.Application do
     if Application.get_env(:bot_army_llm, :start_repo, true) do
       children
     else
-      Enum.reject(children, &(&1 == BotArmyLlm.Repo))
+      Enum.reject(children, &(&1 in [BotArmyLlm.Repo, BotArmyLlm.Contribution]))
     end
   end
 

@@ -1,10 +1,30 @@
 defmodule BotArmyLlm.TriageQueueTest do
-  use ExUnit.Case, async: true
+  # NOT async: two tests below write the global :provider_chain app env, which
+  # BotArmyLlm.ProviderReachTest asserts on from its own process. Measured
+  # 2026-12-17: that file's "a proxy that can serve answers as it always did"
+  # failed inside `make push`, then passed three times in isolation and twice in
+  # the full suite — a race, reported as a regression in the module under test.
+  # The setup below restores the key instead of deleting it, so this file also
+  # stops wiping a chain another suite had configured.
+  use ExUnit.Case, async: false
   @moduletag :core
 
   alias BotArmyLlm.TriageQueue
 
   @now 1_700_000_000
+
+  setup do
+    saved = Application.fetch_env(:bot_army_llm, :provider_chain)
+
+    on_exit(fn ->
+      case saved do
+        {:ok, chain} -> Application.put_env(:bot_army_llm, :provider_chain, chain)
+        :error -> Application.delete_env(:bot_army_llm, :provider_chain)
+      end
+    end)
+
+    :ok
+  end
 
   defp start(opts \\ []) do
     test = self()
@@ -442,7 +462,6 @@ defmodule BotArmyLlm.TriageQueueTest do
 
     test "the breaker the cloud lane trips for ollama.com models is watched when the chain has ollama" do
       Application.put_env(:bot_army_llm, :provider_chain, [:ollama, :anthropic])
-      on_exit(fn -> Application.delete_env(:bot_army_llm, :provider_chain) end)
 
       q = start(auto_mode: true, breaker_state: fn _ -> :closed end)
 
@@ -452,7 +471,6 @@ defmodule BotArmyLlm.TriageQueueTest do
 
     test "no probe is sent to :ollama_cloud, because a probe there would be an ollama.com call" do
       Application.put_env(:bot_army_llm, :provider_chain, [:ollama, :blackbox])
-      on_exit(fn -> Application.delete_env(:bot_army_llm, :provider_chain) end)
       test_pid = self()
 
       q =

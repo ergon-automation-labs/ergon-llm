@@ -89,11 +89,15 @@ defmodule BotArmyLlm.EmbedHandheldPoolTest do
     end
   end
 
-  test "rotation sends requests to both hosts and every one succeeds" do
+  test "rotation alternates between hosts and every request succeeds" do
     a = start_host(:a)
     b = start_host(:b)
 
     System.put_env("BOT_ARMY_LLM_HANDHELD_EMBED_URL", "#{a},#{b}")
+    # Rotation is a turn order, so a fixed starting point makes the split an
+    # assertion instead of a probability. Without this the old coin-flip
+    # implementation passed most runs and failed a release build at 18:37.
+    LlmClient.reset_handheld_rotation()
 
     for i <- 1..20 do
       assert {:ok, %{embedding: [0.25, 0.5, 0.75]}} =
@@ -104,7 +108,9 @@ defmodule BotArmyLlm.EmbedHandheldPoolTest do
     hits_b = drain_hits(:b)
 
     assert hits_a + hits_b == 20
-    assert hits_a > 0 and hits_b > 0
+    # Exactly half each: 20 sequential calls over two hosts is 10 turns apiece, and
+    # an even split is what "assist with load" claims.
+    assert hits_a == 10 and hits_b == 10
   end
 
   test "failover keeps the slow host idle while the first one answers" do

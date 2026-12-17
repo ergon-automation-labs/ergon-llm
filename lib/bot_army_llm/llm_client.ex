@@ -2115,9 +2115,44 @@ defmodule BotArmyLlm.LlmClient do
         urls
 
       :rotate ->
-        offset = rem(:erlang.unique_integer([:positive]), length(urls))
+        # Round-robin, not a coin flip. The previous version took
+        # `rem(:erlang.unique_integer([:positive]), 2)`, which reads as "pick a host
+        # at random" but is actually "read the parity of a global counter": when
+        # another process increments that counter once between each of this
+        # process's calls, every call lands on the same parity and the whole pool
+        # drains to one host — the exact failure the pool exists to prevent. The
+        # rotation test caught it at 18:37 on 2026-12-17 as an intermittent
+        # `hits_a > 0 and hits_b > 0`.
+        #
+        # A turn order is global on purpose: a short-lived caller process (the proxy
+        # handles one message per process) that kept its own counter would always
+        # start at the Deck and starve the Nova.
+        turn = :atomics.add_get(handheld_rotator(), 1, 1) - 1
+        offset = rem(turn, length(urls))
         Enum.drop(urls, offset) ++ Enum.take(urls, offset)
     end
+  end
+
+  defp handheld_rotator do
+    key = {__MODULE__, :handheld_rotator}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        ref = :atomics.new(1, signed: false)
+        :persistent_term.put(key, ref)
+        ref
+
+      ref ->
+        ref
+    end
+  end
+
+  @doc false
+  # Test support: restart the pool's turn order, so a two-host test can assert an
+  # exact split instead of hoping the coin lands on both sides.
+  def reset_handheld_rotation do
+    :atomics.put(handheld_rotator(), 1, 0)
+    :ok
   end
 
   defp handheld_embed_call(url, model, text) do

@@ -35,6 +35,7 @@ defmodule BotArmyLlm.LlmClient do
     HttpFallback,
     OllamaHealthChecker,
     OllamaWireFormat,
+    RerankConfig,
     RoutingEngine,
     SafetyClassifier
   }
@@ -309,6 +310,46 @@ defmodule BotArmyLlm.LlmClient do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  @doc """
+  Rank `documents` (plain strings) against `query` with the handheld reranker.
+
+  Retrieval's second stage. The vector store orders by cosine distance, which
+  answers "near this query" and not "answers this question"; a cross-encoder reads
+  the pair together and scores relevance directly. The host serves
+  `bge-reranker-v2-m3` on the Steam Deck (`llama-server --reranking`).
+
+  Returns `{:ok, [%{index: i, score: s}]}` sorted best-first, where `index` is the
+  position in `documents` — the caller keeps its own list and applies the order.
+
+  Sorted here even though the host sorts too: the contract a caller relies on is
+  this function's, and a host that changed its reply order (TEI's `/rerank` returns
+  a bare array; the OAI shape nests it under `results`) must not silently reorder
+  the fleet's search results.
+
+  Options:
+    - `:model` — the id sent to the host (default `"bge-reranker"`, which is
+      cosmetic: a llama.cpp server serves the one model it was started with)
+
+  Returns `{:error, :rerank_not_configured}` when no host is configured, so a
+  caller can distinguish "off" from "down" and degrade to vector order.
+  """
+  def rerank(query, documents, opts \\ [])
+      when is_binary(query) and is_list(documents) and is_list(opts) do
+    cond do
+      Enum.any?(documents, &(not is_binary(&1))) ->
+        {:error, :invalid_documents}
+
+      documents == [] ->
+        {:ok, []}
+
+      true ->
+        case RerankConfig.rerank_url() do
+          nil -> {:error, :rerank_not_configured}
+          url -> handheld_rerank_call(url, query, documents, opts)
+        end
     end
   end
 
@@ -2108,6 +2149,86 @@ defmodule BotArmyLlm.LlmClient do
     end
   rescue
     _ -> {:error, :request_failed}
+  end
+
+  # One call, one host: a reranker has no pool. Two hosts would answer the same
+  # pair with two different orders, and falling through mid-request would produce a
+  # ranking that belongs to neither — the caller would rather have vector order.
+  defp handheld_rerank_call(url, query, documents, opts) do
+    endpoint = "#{url}/rerank"
+    timeout_ms = RerankConfig.rerank_timeout_ms()
+    connect_timeout_ms = RerankConfig.rerank_connect_timeout_ms()
+    start_time = System.monotonic_time(:millisecond)
+
+    payload =
+      Jason.encode!(%{
+        "model" => Keyword.get(opts, :model, "bge-reranker"),
+        "query" => query,
+        "documents" => documents,
+        "top_n" => length(documents)
+      })
+
+    case HTTPoison.post(endpoint, payload, [{"Content-Type", "application/json"}],
+           recv_timeout: timeout_ms,
+           timeout: connect_timeout_ms
+         ) do
+      {:ok, %HTTPoison.Response{status_code: 200, body: body}} ->
+        case decode_rerank(body) do
+          {:ok, ranked} ->
+            Logger.debug(
+              "Rerank: #{length(documents)} candidates in " <>
+                "#{System.monotonic_time(:millisecond) - start_time}ms"
+            )
+
+            {:ok, ranked}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      {:ok, %HTTPoison.Response{status_code: status}} ->
+        {:error, {:http_error, status}}
+
+      {:error, reason} ->
+        {:error, {:connection_error, reason}}
+    end
+  rescue
+    _ -> {:error, :request_failed}
+  end
+
+  # Both reply shapes the host can produce: `/rerank` nests `results` and calls the
+  # number `relevance_score`; `/v1/rerank` returns a bare array of `score`. Accepting
+  # both costs three lines and means a future `--rerank` flag change on the host is
+  # not a client outage.
+  defp decode_rerank(body) do
+    case Jason.decode(body) do
+      {:ok, %{"results" => results}} when is_list(results) -> to_ranking(results)
+      {:ok, results} when is_list(results) -> to_ranking(results)
+      {:ok, _} -> {:error, :invalid_response_format}
+      {:error, _} -> {:error, :invalid_response_format}
+    end
+  end
+
+  defp to_ranking(results) do
+    ranking =
+      Enum.map(results, fn
+        %{"index" => index, "relevance_score" => score}
+        when is_integer(index) and is_number(score) ->
+          %{index: index, score: score * 1.0}
+
+        %{"index" => index, "score" => score}
+        when is_integer(index) and is_number(score) ->
+          %{index: index, score: score * 1.0}
+
+        _ ->
+          nil
+      end)
+
+    if Enum.any?(ranking, &is_nil/1) do
+      {:error, :invalid_response_format}
+    else
+      {:ok, Enum.sort_by(ranking, & &1.score, :desc)}
+    end
   end
 
   defp openrouter_embed_call(api_key, model, text) do

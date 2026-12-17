@@ -9,11 +9,18 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
   """
 
   require Logger
-  alias BotArmyLlm.{EmbeddingConfig, EventBuilder}
+  alias BotArmyLlm.{EmbeddingConfig, EventBuilder, RerankConfig}
   alias BotArmyLlm.NATS.Publisher
 
   defp vector_store do
     Application.get_env(:bot_army_llm, :vector_store, BotArmyLlm.VectorStore)
+  end
+
+  # Same seam as :llm_client and :vector_store. A search's answer is its published
+  # payload — "reranked" and the order it chose are the contract callers read — so a
+  # test that cannot see the event can only assert that nothing crashed.
+  defp publisher do
+    Application.get_env(:bot_army_llm, :publisher, BotArmyLlm.NATS.Publisher)
   end
 
   @doc """
@@ -61,9 +68,18 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
     "document_type": string (optional),
     "source": string (optional),
     "min_similarity": float (optional, default: 0.0),
+    "rerank": boolean (optional, default: true when a reranker is configured),
     "model": string (optional; same semantics as index — per-provider defaults or one explicit id)
   }
   ```
+
+  With a reranker configured (`BOT_ARMY_LLM_RERANK_URL`), search fetches
+  `RerankConfig.candidate_count(limit)` candidates, has the cross-encoder score each
+  one against the query, and returns the best `limit` in that order. A candidate is
+  reranked on its opening ~2000 characters, which is what a cross-encoder's 2048-token
+  window can read anyway. If the rerank host is down the result is the vector order —
+  the same answer the fleet had before reranking existed — and `"reranked"` says
+  which of the two a caller got.
 
   Publishes:
   - `llm.rag.search.result` with matching documents
@@ -184,12 +200,17 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
     document_type = payload["document_type"]
     source = payload["source"]
     min_similarity = Map.get(payload, "min_similarity", 0.0)
+    rerank? = rerank_requested?(payload) and RerankConfig.rerank_enabled?()
+
+    # Over-fetch only when a second stage will look at the candidates: a reranker
+    # cannot fix an ordering mistake at rank 14 if it was shown 5 rows.
+    fetch_limit = if rerank?, do: RerankConfig.candidate_count(limit), else: limit
 
     Logger.debug("Searching for: #{query}")
 
     case llm_client.embed(query, model) do
       {:ok, response} ->
-        search_opts = [limit: limit, min_similarity: min_similarity]
+        search_opts = [limit: fetch_limit, min_similarity: min_similarity]
 
         search_opts =
           if is_binary(document_type),
@@ -203,7 +224,15 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
 
         case vector_store().search(response.embedding, search_opts) do
           {:ok, results} ->
-            publish_search_result(results, event_id, tenant_id, user_id)
+            {ranked, reranked?} = rerank_or_keep(results, query, limit, rerank?, llm_client)
+
+            publish_search_result(
+              ranked,
+              %{reranked: reranked?, candidates: length(results)},
+              event_id,
+              tenant_id,
+              user_id
+            )
 
           {:error, reason} ->
             Logger.error("Search failed: #{inspect(reason)}")
@@ -214,6 +243,67 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
         Logger.error("Query embedding generation failed: #{inspect(reason)}")
         publish_error(event_id, reason, "Failed to generate query embedding", tenant_id, user_id)
     end
+  end
+
+  # `"rerank": false` opts one caller out so it can compare orders; absent means
+  # "do the better thing", which is only ever true once a host is configured.
+  defp rerank_requested?(payload) do
+    case Map.get(payload, "rerank") do
+      false -> false
+      "false" -> false
+      "off" -> false
+      0 -> false
+      _ -> true
+    end
+  end
+
+  defp rerank_or_keep(results, _query, limit, false, _client),
+    do: {Enum.take(results, limit), false}
+
+  defp rerank_or_keep(results, _query, limit, true, _client) when length(results) < 2,
+    do: {Enum.take(results, limit), false}
+
+  defp rerank_or_keep(results, query, limit, true, llm_client) do
+    case llm_client.rerank(query, Enum.map(results, &rerank_text/1)) do
+      {:ok, ranking} ->
+        Logger.debug("Reranked #{length(results)} candidates")
+        {apply_ranking(results, ranking, limit), true}
+
+      {:error, reason} ->
+        # Degrade to what the fleet returned before reranking existed. A search that
+        # answers in cosine order is useful; a search that answers with an error
+        # because its optional second stage was asleep is not.
+        Logger.info("Rerank skipped (#{inspect(reason)}); returning vector order")
+        {Enum.take(results, limit), false}
+    end
+  end
+
+  # A cross-encoder reads query and document together, once, inside a 2048-token
+  # window — so there is nothing to gain from shipping 35 KB of chunk and much to
+  # lose: the host truncates it anyway and every candidate then costs the same as
+  # the longest one. 2000 characters is ~500 tokens of the passage's opening.
+  @rerank_chars 2_000
+
+  defp rerank_text(%{content: content}) when is_binary(content),
+    do: String.slice(content, 0, @rerank_chars)
+
+  defp rerank_text(%{"content" => content}) when is_binary(content),
+    do: String.slice(content, 0, @rerank_chars)
+
+  defp rerank_text(_), do: ""
+
+  # Ranking indexes into the candidate list the reranker saw, so the caller's own
+  # rows come back enriched rather than rebuilt: every field the vector store
+  # returned survives, plus the score that decided the order.
+  defp apply_ranking(results, ranking, limit) do
+    ranking
+    |> Enum.flat_map(fn %{index: index, score: score} ->
+      case Enum.at(results, index) do
+        nil -> []
+        row -> [Map.put(row, :rerank_score, Float.round(score * 1.0, 6))]
+      end
+    end)
+    |> Enum.take(limit)
   end
 
   defp process_delete(payload, event_id, tenant_id, user_id) do
@@ -242,16 +332,18 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
 
     event_data = EventBuilder.build("llm.rag.indexed", payload)
 
-    case BotArmyLlm.NATS.Publisher.publish(event_data) do
+    case publisher().publish(event_data) do
       :ok -> Logger.info("Published RAG indexed event")
       {:error, reason} -> Logger.error("Failed to publish indexed event: #{inspect(reason)}")
     end
   end
 
-  defp publish_search_result(results, triggered_by_event_id, tenant_id, user_id) do
+  defp publish_search_result(results, meta, triggered_by_event_id, tenant_id, user_id) do
     payload = %{
       "results" => results,
       "count" => length(results),
+      "reranked" => meta.reranked,
+      "candidates" => meta.candidates,
       "triggered_by_event_id" => triggered_by_event_id,
       "tenant_id" => tenant_id,
       "user_id" => user_id
@@ -259,7 +351,7 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
 
     event_data = EventBuilder.build("llm.rag.search.result", payload)
 
-    case BotArmyLlm.NATS.Publisher.publish(event_data) do
+    case publisher().publish(event_data) do
       :ok -> Logger.info("Published RAG search result")
       {:error, reason} -> Logger.error("Failed to publish search result: #{inspect(reason)}")
     end
@@ -275,7 +367,7 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
 
     event_data = EventBuilder.build("llm.rag.deleted", payload)
 
-    case BotArmyLlm.NATS.Publisher.publish(event_data) do
+    case publisher().publish(event_data) do
       :ok -> Logger.info("Published RAG deleted event")
       {:error, reason} -> Logger.error("Failed to publish deleted event: #{inspect(reason)}")
     end
@@ -299,7 +391,7 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
       }
     }
 
-    case BotArmyLlm.NATS.Publisher.publish(error_event) do
+    case publisher().publish(error_event) do
       :ok -> Logger.debug("Published error event")
       {:error, err} -> Logger.error("Failed to publish error: #{inspect(err)}")
     end

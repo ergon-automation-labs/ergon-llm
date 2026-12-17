@@ -34,13 +34,14 @@ defmodule BotArmyLlm.VectorStore do
         "source" => string (required),
         "content" => string (required),
         "embedding" => vector (required),
-        "metadata" => map (optional)
+        "metadata" => map (optional),
+        "tenant_id" => uuid (optional, defaults to the fleet's single tenant)
       }
 
   Returns: {:ok, embedding_id} | {:error, reason}
   """
   def index(doc_map) when is_map(doc_map) do
-    case Embedding.changeset(doc_map) |> repo().insert() do
+    case doc_map |> with_tenant() |> Embedding.changeset() |> repo().insert() do
       {:ok, embedding} ->
         Logger.info("Indexed document: #{doc_map["document_id"]}")
         {:ok, embedding.id}
@@ -52,6 +53,27 @@ defmodule BotArmyLlm.VectorStore do
       {:error, reason} ->
         Logger.error("Failed to index document: #{inspect(reason)}")
         {:error, reason}
+    end
+  end
+
+  # `embeddings.tenant_id` is NOT NULL (migration 20260404000001) and a RAG caller
+  # routinely has no tenant in its envelope. Without this default EVERY index write
+  # failed with a not-null violation, which `CircuitBreakerRepo` reports as the
+  # message-free `:database_connection_failed` — so retrieval answered searches over
+  # an empty table for as long as the column existed (measured on air 2026-12-17).
+  # The table demands the value; the store is what writes the table, so the store
+  # supplies it rather than each caller remembering to.
+  defp with_tenant(doc_map) do
+    case Map.get(doc_map, "tenant_id") do
+      value when is_binary(value) and value != "" ->
+        doc_map
+
+      _ ->
+        Map.put(
+          doc_map,
+          "tenant_id",
+          BotArmyLibraryRuntime.Tenant.default_tenant_id()
+        )
     end
   end
 

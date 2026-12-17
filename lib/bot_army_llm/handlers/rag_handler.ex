@@ -174,7 +174,11 @@ defmodule BotArmyLlm.Handlers.RAGHandler do
           "source" => payload["source"],
           "content" => payload["content"],
           "embedding" => response.embedding,
-          "metadata" => Map.get(payload, "metadata")
+          "metadata" => Map.get(payload, "metadata"),
+          # Carried through so a multi-tenant caller keeps its own rows. `nil` is
+          # fine: `VectorStore.index/1` fills in the fleet's single tenant.
+          "tenant_id" => tenant_id,
+          "user_id" => user_id
         }
 
         case vector_store().index(doc_map) do

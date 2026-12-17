@@ -2,6 +2,9 @@ defmodule BotArmyLlm.VectorStoreTestRepoMock do
   @moduledoc "Mock Repo for VectorStore testing"
 
   def insert(changeset) do
+    # Lets a test read what the store actually asked the repo to store.
+    Process.put({:vector_store_test, :last_changeset}, changeset)
+
     case changeset.valid? do
       true ->
         # Return a successful insert with a generated ID
@@ -65,6 +68,41 @@ defmodule BotArmyLlm.VectorStoreTest do
 
       assert is_binary(id)
       assert String.length(id) > 0
+    end
+
+    test "supplies the fleet's tenant when the caller has none" do
+      doc_map = %{
+        "document_id" => "doc-tenant",
+        "document_type" => "gtd_task",
+        "source" => "bot_army_gtd",
+        "content" => "no tenant in this envelope",
+        "embedding" => create_test_vector()
+      }
+
+      {:ok, _id} = VectorStore.index(doc_map)
+
+      changeset = Process.get({:vector_store_test, :last_changeset})
+
+      assert Ecto.Changeset.get_field(changeset, :tenant_id) ==
+               BotArmyLibraryRuntime.Tenant.default_tenant_id()
+    end
+
+    test "keeps an explicit tenant instead of replacing it" do
+      caller_tenant = "11111111-1111-1111-1111-111111111111"
+
+      doc_map = %{
+        "document_id" => "doc-tenant-explicit",
+        "document_type" => "gtd_task",
+        "source" => "bot_army_gtd",
+        "content" => "a tenant said who it was",
+        "embedding" => create_test_vector(),
+        "tenant_id" => caller_tenant
+      }
+
+      {:ok, _id} = VectorStore.index(doc_map)
+
+      changeset = Process.get({:vector_store_test, :last_changeset})
+      assert Ecto.Changeset.get_field(changeset, :tenant_id) == caller_tenant
     end
 
     test "rejects invalid document without required fields" do

@@ -96,3 +96,96 @@ defmodule BotArmyLlm.VectorDbIntegrationTest do
     assert_in_delta similarity, 1.0, 0.0001
   end
 end
+
+defmodule BotArmyLlm.RepoVectorIntegrationTest do
+  @moduledoc """
+  The same round trip as above, but through `BotArmyLlm.Repo` — the path a live
+  `llm.rag.index` actually takes, including `CircuitBreakerRepo.insert/2`, the
+  changeset, and `Pgvector.Ecto.Vector` encoding.
+
+  It exists because raw Postgrex can be green while the bot still answers
+  `:database_connection_failed`: on air 2026-12-17 the raw probe inserted a vector
+  without complaint while every `VectorStore.index/1` call from the release failed,
+  and the error tuple carries no Postgres message to diagnose with.
+  """
+
+  use ExUnit.Case, async: false
+  import Ecto.Query, only: [from: 2]
+
+  @moduletag :integration
+
+  @document_id "repo-pgvector-roundtrip-probe"
+
+  setup_all do
+    config = [
+      hostname: System.get_env("PGHOST", "127.0.0.1"),
+      port: String.to_integer(System.get_env("PGPORT", "30006")),
+      username: System.get_env("PGUSER", "postgres"),
+      password: System.get_env("PGPASSWORD", "postgres"),
+      database: System.get_env("PGDATABASE", "ergon_llm"),
+      types: BotArmyLlm.PostgrexTypes,
+      priv: "priv/repo",
+      pool_size: 1,
+      log: false
+    ]
+
+    Application.put_env(:bot_army_llm, BotArmyLlm.Repo, config)
+
+    case BotArmyLlm.Repo.start_link() do
+      {:ok, pid} -> {:ok, repo: pid}
+      {:error, {:already_started, pid}} -> {:ok, repo: pid}
+      {:error, reason} -> flunk("Repo could not start: #{inspect(reason)}")
+    end
+  end
+
+  setup do
+    BotArmyLlm.Repo.delete_all(
+      from(e in BotArmyLlm.Schemas.Embedding, where: e.document_id == ^@document_id)
+    )
+
+    on_exit(fn ->
+      BotArmyLlm.Repo.delete_all(
+        from(e in BotArmyLlm.Schemas.Embedding, where: e.document_id == ^@document_id)
+      )
+    end)
+  end
+
+  test "VectorStore.index/1 stores a document the repo can read back" do
+    doc = %{
+      "document_id" => @document_id,
+      "document_type" => "probe",
+      "source" => "integration",
+      "content" => "a repo round trip",
+      "embedding" => List.duplicate(0.125, 768)
+    }
+
+    case BotArmyLlm.VectorStore.index(doc) do
+      {:ok, _id} ->
+        :ok
+
+      other ->
+        # `insert!/2` is not overridden by CircuitBreakerRepo, so it raises the real
+        # exception instead of a tuple with the message thrown away.
+        detail =
+          try do
+            BotArmyLlm.Repo.insert!(BotArmyLlm.Schemas.Embedding.changeset(doc))
+            "insert! unexpectedly succeeded"
+          rescue
+            e -> Exception.format(:error, e, __STACKTRACE__)
+          end
+
+        flunk("""
+        VectorStore.index/1 did not store the document: #{inspect(other)}
+
+        Raw insert!: #{detail}
+
+        If this is :database_connection_failed the Postgres message was swallowed by
+        CircuitBreakerRepo.normalize/1 — query the database directly for the real error.
+        """)
+    end
+
+    {:ok, results} = BotArmyLlm.VectorStore.search(List.duplicate(0.125, 768), limit: 3)
+
+    assert [%{document_id: @document_id} | _] = results
+  end
+end

@@ -60,6 +60,7 @@ defmodule BotArmyLlm.LocalQueueManager do
   @impl true
   def handle_cast(:increment, state) do
     new_state = %{state | pending: state.pending + 1, last_activity_at: DateTime.utc_now()}
+    BotArmyLibraryRuntime.Progress.depth(:llm_lane, new_state.pending)
     Logger.debug("Local AI queue incremented: #{new_state.pending} pending requests")
     {:noreply, new_state}
   end
@@ -68,6 +69,7 @@ defmodule BotArmyLlm.LocalQueueManager do
   def handle_cast(:decrement, state) do
     new_count = max(0, state.pending - 1)
     new_state = %{state | pending: new_count, last_activity_at: DateTime.utc_now()}
+    BotArmyLibraryRuntime.Progress.touch(:llm_lane, queue_depth: new_count)
     Logger.debug("Local AI queue decremented: #{new_count} pending requests")
     {:noreply, new_state}
   end

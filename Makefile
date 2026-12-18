@@ -2,40 +2,9 @@ SCRIPTS_DIRECTORY ?= $(abspath $(CURDIR)/../scripts)
 
 .PHONY: test-handlers test-stores test-nats test-integration test-full setup help deps run test dialyzer coverage check format clean release publish-release setup-hooks setup-db reset-db logs logs-tail logs-errors push-and-publish sync-release-version
 
-help:
-	@echo "BotArmyLlm - LLM Bot"
-	@echo ""
-	@echo "Setup commands:"
-	@echo "  make setup           - Set up project (deps.get + install git hooks + setup database)"
-	@echo "  make setup-hooks     - Install git hooks for pre-push validation"
-	@echo "  make setup-db        - Create and migrate test database (required for testing)"
-	@echo "  make reset-db        - Drop and recreate test database (useful for troubleshooting)"
-	@echo ""
-	@echo "Development commands:"
-	@echo "  make run             - Start LLM service (NATS consumer)"
-	@echo "  make test            - Run all tests"
-	@echo "  make credo           - Run linter"
-	@echo "  make dialyzer        - Run static analysis"
-	@echo "  make coverage        - Run tests with coverage"
-	@echo "  make check           - Run all checks (test, credo, dialyzer)"
-	@echo "  make format          - Format Elixir code"
-	@echo "  make clean           - Clean build artifacts"
-	@echo ""
-	@echo "Logging commands (server /var/log/bot_army/llm_proxy.log):"
-	@echo "  make logs            - Last 100 lines with grc colors"
-	@echo "  make logs-tail       - Tail with grc (brew install grc; make -C .. install-grc)"
-	@echo "  make logs-errors     - Recent errors/warnings with grc"
-	@echo ""
-	@echo "Release commands:"
-	@echo "  make release         - Build OTP release (runs test first; same gate as pre-push)"
-	@echo "  make publish-release - Build, package, and publish to GitHub"
-	@echo ""
-	@echo "Normal workflow:"
-	@echo "  git push             - Fast compile+test validation"
-	@echo "  make push-and-publish - Push then publish release asset"
-	@echo ""
 
-setup: init deps setup-hooks setup-db
+##@ Setup commands
+setup: init deps setup-hooks setup-db ## Set up project (deps.get + install git hooks + setup database)
 	@echo "✓ Setup complete!"
 	@echo ""
 	@echo "Next steps:"
@@ -44,13 +13,13 @@ setup: init deps setup-hooks setup-db
 	@echo "  3. Start developing!"
 	@echo ""
 
-setup-db:
+setup-db: ## Create and migrate test database (required for testing)
 	@echo "Setting up test database..."
 	@MIX_ENV=test $(MIX) ecto.create || true
 	@MIX_ENV=test $(MIX) ecto.migrate
 	@echo "✓ Test database created and migrations applied"
 
-reset-db:
+reset-db: ## Drop and recreate test database (useful for troubleshooting)
 	@echo "⚠️  Resetting test database (dropping and recreating)..."
 	@MIX_ENV=test $(MIX) ecto.drop || true
 	@MIX_ENV=test $(MIX) ecto.create
@@ -72,10 +41,11 @@ _compile-impl:
 deps:
 	$(MIX) deps.get
 
-run:
+##@ Development commands
+run: ## Start LLM service (NATS consumer)
 	$(MIX) run --no-halt
 
-test:
+test: ## Run all tests
 	@BOT_NAME=llm; \
 	LOG_FILE="/tmp/test-$${BOT_NAME}-$$(date +%s).log"; \
 	echo "Running tests and logging to $$LOG_FILE..."; \
@@ -100,24 +70,25 @@ test-integration:
 test-full:
 	$(MIX) test --include integration --include nats_live --trace
 
-dialyzer: deps
+dialyzer: deps ## Run static analysis
 	$(MIX) dialyzer
 
-coverage:
+coverage: ## Run tests with coverage
 	$(MIX) coveralls
 
-check: test credo
+check: test credo ## Run all checks (test, credo, dialyzer)
 	@echo "All checks passed!"
 
-format:
+format: ## Format Elixir code
 	$(MIX) format
 
-clean:
+clean: ## Clean build artifacts
 	$(MIX) clean
 	rm -rf _build cover
 	rm -rf llm_proxy-*.tar.gz
 
-release: check
+##@ Release commands
+release: check ## Build OTP release (runs test first; same gate as pre-push)
 	@echo "==============================================="
 	@echo "Building OTP release"
 	@echo "==============================================="
@@ -148,7 +119,7 @@ sync-release-version:
 	echo "$$VERSION" > .release-published; \
 	echo "✅ Synced release version: v$$VERSION ($$TIMESTAMP)"
 
-publish-release:
+publish-release: ## Build, package, and publish to GitHub
 	@BOT_NAME=llm; LOG_FILE="/tmp/publish-release-$${BOT_NAME}-$$(date +%s).log"; { \
 	set -e; \
 	set -o pipefail; \
@@ -226,16 +197,18 @@ publish-release:
 	echo "✓ Publish-release log: $$LOG_FILE"; \
 	} 2>&1 | tee "$$LOG_FILE"
 
-push-and-publish: git-push publish-release
-logs:
+##@ Normal workflow
+push-and-publish: git-push publish-release ## Push then publish release asset
+##@ Logging commands (server /var/log/bot_army/llm_proxy.log)
+logs: ## Last 100 lines with grc colors
 	@echo "Last 100 lines of llm_proxy logs:"
 	@echo "=================================="
 	@tail -100 /var/log/bot_army/llm_proxy.log 2>/dev/null | grc --config=conf.bot_army_elixir cat || echo "Log file not found at /var/log/bot_army/llm_proxy.log (brew install grc; make -C .. install-grc)"
 
-logs-tail:
+logs-tail: ## Tail with grc (brew install grc; make -C .. install-grc)
 	@$(SCRIPTS_DIRECTORY)/tail_bot_log.sh
 
-logs-errors:
+logs-errors: ## Recent errors/warnings with grc
 	@echo "Error and warning lines from llm_proxy logs:"
 	@echo "============================================="
 	@grep -E '\[error\]|\[warning\]' /var/log/bot_army/llm_proxy.log 2>/dev/null | tail -50 | grc --config=conf.bot_army_elixir cat || echo "No errors found or log file not accessible"
@@ -258,3 +231,4 @@ $(warning bot_army_infra not found at $(BOT_ARMY_COMMON_MK) - shared targets una
 else
 include $(BOT_ARMY_COMMON_MK)
 endif
+HELP_TITLE := BotArmyLlm - LLM Bot

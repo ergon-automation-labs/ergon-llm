@@ -1453,11 +1453,43 @@ defmodule BotArmyLlm.NATS.Consumer do
             "so that the node that can serve is the one that answers"
         )
 
+        record_declined(payload, subject)
         false
       end
     else
       true
     end
+  end
+
+  # A silent node writes nothing on the chat path, so without this row a request that no node
+  # served left no trace anywhere: the ledger's error count fell to zero while callers timed out.
+  defp record_declined(payload, subject) do
+    case BotArmyLlm.TokenAccounting.record(declined_usage(payload, subject)) do
+      {:ok, _} -> :ok
+      {:error, reason} -> Logger.warning("declined chat not recorded: #{inspect(reason)}")
+    end
+  rescue
+    e -> Logger.warning("declined chat not recorded: #{Exception.message(e)}")
+  end
+
+  @doc """
+  The `token_usage` row for a chat request this node declined: `outcome: "declined"`, no provider
+  and no model (`"none"`, because both are required and neither ran), and the caller's request id
+  when it sent one, so the row can be matched to the request that a peer may have answered.
+  """
+  @spec declined_usage(map(), String.t()) :: map()
+  def declined_usage(payload, subject) when is_map(payload) do
+    %{
+      "event_id" => payload["request_id"] || Ecto.UUID.generate(),
+      "event_type" => "llm.chat",
+      "source" => "nats:" <> subject,
+      "provider" => "none",
+      "model" => "none",
+      "tokens_input" => 0,
+      "tokens_output" => 0,
+      "outcome" => "declined",
+      "error_type" => "no_provider_here"
+    }
   end
 
   defp stay_silent_without_provider? do

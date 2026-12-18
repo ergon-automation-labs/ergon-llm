@@ -17,6 +17,10 @@ defmodule BotArmyLlm.UsageReport do
     * `outcome_unknown` counts the rest, so a report can say what share of the
       window it actually measured instead of printing a rate over a guess.
 
+  `declined` rows (2026-12-18) are chat requests this node left unanswered because no provider
+  here could serve them, so a peer could. They are not calls this node made: they are left out of
+  every count above and reported as `total_declined` and `declined_by_source`.
+
   `latency_p50_ms` / `latency_p95_ms` are nearest-rank over the window's non-nil
   `latency_ms` values, and `latency_samples` is how many rows that was.
   """
@@ -28,7 +32,13 @@ defmodule BotArmyLlm.UsageReport do
   grouped by `provider` and by `source`.
   """
   def summarize(rows) when is_list(rows) do
+    # A declined row is a request this node left for a peer: not a call it made, so it stays out
+    # of the calls, the rates and the per-provider stats, and is reported on its own.
+    {declined, rows} = Enum.split_with(rows, fn row -> get(row, :outcome) == "declined" end)
+
     %{
+      total_declined: length(declined),
+      declined_by_source: declined |> Enum.frequencies_by(&(get(&1, :source) || "unknown")),
       total_calls: length(rows),
       total_tokens_in: sum(rows, :tokens_input),
       total_tokens_out: sum(rows, :tokens_output),

@@ -39,7 +39,7 @@ defmodule BotArmyLlm.Schemas.TokenUsage do
       :tenant_id,
       :user_id
     ])
-    |> Ecto.Changeset.validate_inclusion(:outcome, ["success", "error"])
+    |> Ecto.Changeset.validate_inclusion(:outcome, ["success", "error", "declined"])
     |> Ecto.Changeset.validate_required([
       :event_id,
       :event_type,

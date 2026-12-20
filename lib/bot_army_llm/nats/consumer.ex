@@ -1424,6 +1424,12 @@ defmodule BotArmyLlm.NATS.Consumer do
   its own budget instead of being told in 40 ms, and no caller can be lied to about a request
   a peer would have completed.
 
+  The same rule holds one level down, for a request that arrives with a model whose allowlist
+  entry names a node: on 2026-12-20 mini passed this gate on its own loopback being healthy and
+  then failed the pinned node it cannot reach (`OLLAMA_MINI_URL` is blank there by design), so a
+  dream's `local_ollama` call was answered `:no_providers_available` while air was completing the
+  same request. `LlmClient.reachable?/2` now asks the allowlist's node, not any healthy one.
+
   `LLM_STAY_SILENT_WITHOUT_PROVIDER=false` restores the old always-answer behaviour, which is
   right for a single-node deployment where there is no peer to defer to.
   """

@@ -829,12 +829,61 @@ defmodule BotArmyLlm.NATS.Consumer do
   With triage on, the prompt is admitted to the queue like a chat request: in the lane its route
   (or its own `priority`) names, ranked by sender, and dropped with `expired_in_queue` if it waits
   past what its caller can. With triage off it runs at once, as it always did.
+
+  A proxy that cannot serve the prompt here answers nothing, for the same reason the chat door
+  stays silent: one subscriber per node and no queue group, so silence is what lets the node that
+  *can* serve speak. This door had no such check, and on 2026-12-20 a dream's prompt
+  (`source: local_ollama`, model pinned to node `mini`) was answered by mini's proxy
+  `:no_providers_available` while air was completing the same shape. `serve?: false` opts out for
+  a caller that has already asked, or a single-node deployment with no peer to defer to.
   """
-  @spec run_prompt_door(map(), boolean(), module(), (map() -> term()), keyword()) :: :ok | pid()
+  @spec run_prompt_door(map(), boolean(), module(), (map() -> term()), keyword()) ::
+          :ok | :deferred | pid()
   def run_prompt_door(message, allow_cloud_when_sensitive, llm_client, publish, opts \\ []) do
     payload = prompt_payload(message)
     compute = fn -> prompt_response(payload, message, allow_cloud_when_sensitive, llm_client) end
 
+    cond do
+      not Keyword.get(opts, :serve?, true) ->
+        run_admitted(payload, compute, publish, opts)
+
+      serve_prompt_here?(payload, message, allow_cloud_when_sensitive) ->
+        run_admitted(payload, compute, publish, opts)
+
+      true ->
+        :deferred
+    end
+  end
+
+  # The gate for `llm.prompt.submit`, asking the same question the turn will ask: the options
+  # `prompt_response/4` builds, handed to the same reachability check the chat door uses.
+  @doc false
+  @spec serve_prompt_here?(map(), map(), boolean()) :: boolean()
+  def serve_prompt_here?(payload, _message, allow_cloud_when_sensitive) do
+    text = Map.get(payload, "text") || ""
+
+    opts =
+      prompt_opts(
+        payload,
+        Map.get(payload, "model", "auto"),
+        Map.get(payload, "allow_cloud_when_sensitive", allow_cloud_when_sensitive),
+        Map.get(payload, "reasoning_mode")
+      )
+
+    if BotArmyLlm.LlmClient.reachable?(text, opts) do
+      true
+    else
+      Logger.warning(
+        "llm_proxy #{node()}: no provider can serve llm.prompt.submit here — staying silent " <>
+          "so that the node that can serve is the one that answers"
+      )
+
+      record_declined(payload, "llm.prompt.submit")
+      false
+    end
+  end
+
+  defp run_admitted(payload, compute, publish, opts) do
     if Keyword.get(opts, :triage?, BotArmyLlm.TriageAdmission.enabled?()) do
       lane = prompt_lane(payload)
 

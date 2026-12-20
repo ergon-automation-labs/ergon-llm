@@ -186,6 +186,64 @@ defmodule BotArmyLlm.ProviderReachTest do
     end
   end
 
+  describe "the prompt door's gate (llm.prompt.submit)" do
+    defmodule Answers do
+      @moduledoc false
+      def complete(text, _opts),
+        do:
+          {:ok,
+           %{
+             completion: "re: " <> text,
+             model_used: "m",
+             provider: :local_ollama,
+             tokens_input: 1,
+             tokens_output: 1
+           }}
+    end
+
+    defmodule Exploding do
+      @moduledoc false
+      def complete(_text, _opts),
+        do: raise("a prompt this proxy cannot serve was asked of the model")
+    end
+
+    test "a prompt pinned to a node this proxy cannot reach is not answered" do
+      given([:local_ollama], LoopbackOnly)
+      allowlist(~s([{"model": "qwen4:35b-a3b-q4_K_M", "node": "mini"}]))
+      me = self()
+
+      assert Consumer.run_prompt_door(
+               %{
+                 "text" => "dream",
+                 "model" => "qwen4:35b-a3b-q4_K_M",
+                 "source" => "local_ollama"
+               },
+               false,
+               Exploding,
+               &send(me, {:published, &1}),
+               triage?: false
+             ) == :deferred
+
+      refute_receive {:published, _}, 50
+    end
+
+    test "the same prompt is answered where the node it names can serve it" do
+      given([:local_ollama], Up)
+      allowlist(~s([{"model": "qwen4:35b-a3b-q4_K_M", "node": "mini"}]))
+      me = self()
+
+      Consumer.run_prompt_door(
+        %{"text" => "dream", "model" => "qwen4:35b-a3b-q4_K_M", "source" => "local_ollama"},
+        false,
+        Answers,
+        &send(me, {:published, &1}),
+        triage?: false
+      )
+
+      assert_receive {:published, %{"completion" => "re: dream"}}, 2_000
+    end
+  end
+
   describe "Consumer.serve_here?/2" do
     test "a proxy with nothing to serve stays silent on the chat subjects" do
       given([:ollama], Down)

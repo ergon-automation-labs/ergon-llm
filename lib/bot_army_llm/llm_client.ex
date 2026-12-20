@@ -240,26 +240,64 @@ defmodule BotArmyLlm.LlmClient do
 
   # Local Ollama is the one step whose answer is a local fact: which node would take the work.
   # The breaker does not know a node is unplugged, and `complete/2` finds out by asking
-  # `best_ollama_node/1,2` — so does this.
-  defp provider_answers_here?(_provider, complexity, opts) do
-    asked =
-      case Keyword.get(opts, :ollama_node) do
-        node when is_binary(node) and node != "" ->
-          health_checker_module().best_ollama_node(complexity, node)
+  # `best_ollama_node/1,2` — so does this, about the same nodes the turn would ask about.
+  #
+  # `local_ollama` is resolved from its allowlist first, because that is where a model's node
+  # comes from (`local_ollama_target/1`): asking the implicit question, "is any node healthy",
+  # answers for a turn that will never ask it. Measured 2026-12-20 22:51: mini's proxy passed
+  # the gate on its own loopback being healthy and then failed the pinned model's node with
+  # `{:ollama_unavailable, {:node_not_configured, "mini"}}` — its `OLLAMA_MINI_URL` is blank by
+  # design — so spots got `:no_providers_available` while air's proxy was serving the same
+  # request by proxying to mini.
+  defp provider_answers_here?(:local_ollama, complexity, opts) do
+    case BotArmyLlm.LocalOllama.resolve(opts) do
+      {:ok, resolved} ->
+        resolved
+        |> candidate_nodes()
+        |> first_usable_answer(complexity, opts)
 
-        _ ->
-          health_checker_module().best_ollama_node(complexity)
-      end
+      # A model the allowlist does not know, or an allowlist that is empty, is a caller error
+      # every proxy agrees on — and the caller learns the allowed names from the error. Only a
+      # node this machine cannot reach is another machine's job.
+      {:error, {:model_not_allowed, _, _}} ->
+        true
 
-    # "Nobody answered the question" is not the answer "no node can serve". A checker that is
-    # absent, busy or wedged belongs on the reachable side, where the only cost is answering
-    # as before.
-    case asked do
-      {:ok, _url_model} -> true
-      {:error, reason} when reason in [:health_checker_not_running, :health_checker_busy] -> true
-      _ -> false
+      {:error, {:model_not_configured, :local_ollama}} ->
+        true
     end
   end
+
+  # The default `ollama` provider also honours a tier's node list when it has one.
+  defp provider_answers_here?(_provider, complexity, opts) do
+    case Keyword.get(opts, :ollama_nodes) do
+      [_ | _] = nodes -> first_usable_answer(nodes, complexity, opts)
+      _ -> ask_node(Keyword.get(opts, :ollama_node), complexity, opts) |> answered?()
+    end
+  end
+
+  defp first_usable_answer(nodes, complexity, opts) do
+    nodes
+    |> BotArmyLlm.LocalOllama.first_usable(fn node -> ask_node(node, complexity, opts) end)
+    |> answered?()
+  end
+
+  defp ask_node(node, complexity, _opts) when is_binary(node) and node != "" do
+    health_checker_module().best_ollama_node(complexity, node)
+  end
+
+  defp ask_node(_node, complexity, _opts),
+    do: health_checker_module().best_ollama_node(complexity)
+
+  # "Nobody answered the question" is not the answer "no node can serve". A checker that is
+  # absent, busy or wedged belongs on the reachable side, where the only cost is answering
+  # as before.
+  defp answered?({:ok, _url_model}), do: true
+
+  defp answered?({:error, reason})
+       when reason in [:health_checker_not_running, :health_checker_busy],
+       do: true
+
+  defp answered?(_other), do: false
 
   @doc """
   Generate embeddings for a text string using OpenAI-compatible or Ollama API.

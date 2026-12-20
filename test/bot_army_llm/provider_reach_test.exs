@@ -40,6 +40,22 @@ defmodule BotArmyLlm.ProviderReachTest do
     def node_status, do: []
   end
 
+  # Mini's shape on 2026-12-20: its own loopback answers (so the *implicit* question is yes),
+  # while the node its allowlist names has no URL — `OLLAMA_MINI_URL` is blank on mini by
+  # design. The implicit answer was the one the gate asked, and it was answering for a turn
+  # that would never ask it.
+  defmodule LoopbackOnly do
+    @moduledoc false
+    def best_ollama_node(_complexity), do: {:ok, {"http://127.0.0.1:11434", "ornith-1.5:9b"}}
+    def best_ollama_node(_complexity, "mini"), do: {:error, {:node_not_configured, "mini"}}
+
+    def best_ollama_node(_complexity, "air"),
+      do: {:ok, {"http://127.0.0.1:11434", "ornith-1.5:9b"}}
+
+    def load_acceptable?, do: true
+    def node_status, do: []
+  end
+
   defmodule Wedged do
     @moduledoc false
     def best_ollama_node(_complexity), do: {:error, :health_checker_busy}
@@ -62,6 +78,23 @@ defmodule BotArmyLlm.ProviderReachTest do
 
   defp restore(key, :error), do: Application.delete_env(:bot_army_llm, key)
   defp restore(key, {:ok, value}), do: Application.put_env(:bot_army_llm, key, value)
+
+  # `LOCAL_OLLAMA_MODELS` is the pillar's list, read through ConfigLoader; nil means unset.
+  defp allowlist(nil), do: allowlist("")
+
+  defp allowlist(json) when is_binary(json) do
+    previous = Application.get_env(:bot_army_library_runtime, :config_data, %{})
+
+    Application.put_env(
+      :bot_army_library_runtime,
+      :config_data,
+      Map.put(previous, "LOCAL_OLLAMA_MODELS", json)
+    )
+
+    on_exit(fn ->
+      Application.put_env(:bot_army_library_runtime, :config_data, previous)
+    end)
+  end
 
   defp given(chain, checker) do
     Application.put_env(:bot_army_llm, :provider_chain, chain)
@@ -114,6 +147,42 @@ defmodule BotArmyLlm.ProviderReachTest do
     test "a pinned provider that the chain does not allow is not reachable" do
       given([:ollama], Up)
       refute LlmClient.reachable?("hello", providers: [:anthropic])
+    end
+
+    test "the node a model is pinned to is the node asked about, not any healthy one" do
+      given([:local_ollama], LoopbackOnly)
+      allowlist(~s'[{"model": "qwen4:35b-a3b-q4_K_M", "node": "mini"}]')
+
+      refute LlmClient.reachable?("hello",
+               providers: [:local_ollama],
+               model: "qwen4:35b-a3b-q4_K_M"
+             ),
+             "the implicit question is answered by mini's own loopback; the turn asks for the " <>
+               "model's node, which this proxy cannot reach — answering it is how spots got " <>
+               ":no_providers_available while air was serving the same request"
+    end
+
+    test "a model offered on several nodes is served wherever one of them answers" do
+      given([:local_ollama], LoopbackOnly)
+      allowlist(~s'[{"model": "small:2b", "nodes": ["mini", "air"]}]')
+
+      assert LlmClient.reachable?("hello", providers: [:local_ollama], model: "small:2b")
+    end
+
+    test "a model the allowlist does not know is still answered here" do
+      given([:local_ollama], LoopbackOnly)
+      allowlist(~s'[{"model": "qwen4:35b-a3b-q4_K_M", "node": "mini"}]')
+
+      assert LlmClient.reachable?("hello", providers: [:local_ollama], model: "not-configured"),
+             "every proxy has the same allowlist, so the refusal is a fact of the request, " <>
+               "not of this machine — the caller learns the allowed names in 40 ms"
+    end
+
+    test "an empty allowlist is answered here, so the caller is told it is empty" do
+      given([:local_ollama], LoopbackOnly)
+      allowlist(nil)
+
+      assert LlmClient.reachable?("hello", providers: [:local_ollama], model: "anything")
     end
   end
 

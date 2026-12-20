@@ -218,7 +218,18 @@ reachable?("hello", [])
 #=> false        # chain is [:ollama] and no local node will take the turn
 reachable?("hello", ollama_node: "mini")
 #=> false        # the node the caller pinned is the node that has to answer
+reachable?("hello", providers: [:local_ollama], model: "qwen4:35b-a3b-q4_K_M")
+#=> false on mini # the allowlist pins that model to node "mini", which mini has no URL for
+#=> true  on air  # air reaches mini's Ollama over the tailnet
 ```
+
+A `local_ollama` model carries its node in the allowlist (`LOCAL_OLLAMA_MODELS`), not in the
+caller's options, so the check resolves the entry first (`LocalOllama.resolve/1`) and asks about
+the nodes `local_ollama_target/1` would actually ask about. Asking the implicit question instead
+("is any node healthy here") answers for a turn nobody will run: on 2026-12-20 mini's own
+loopback said yes and the pinned node then failed `{:node_not_configured, "mini"}`, for a prompt
+air was completing. A model the allowlist does not know, or an empty allowlist, is still answered
+— every proxy holds the same list, so that refusal is a fact about the request.
 
 The question is asked through the same chain the request would run through, so `provider:`,
 `source:` and `:uncensored` pins are honoured instead of being rerouted. It is deliberately
@@ -229,6 +240,12 @@ never raises.
 `LLM_STAY_SILENT_WITHOUT_PROVIDER=false` restores the always-answer behaviour. That is the right
 setting for a single-node deployment, where there is no peer to defer to and a fast honest
 error beats a caller waiting out its budget.
+
+The same gate covers `llm.prompt.submit`, the door bots use to ask for a prompt rather than a
+chat, and for the same reason: it is also subscribed without a queue group, so a proxy that
+cannot serve must not be the one that answers. It was ungated until 2026-12-20, and mini killed
+a dream job with `:no_providers_available` while air finished the identical prompt 179 s later.
+`run_prompt_door/5` takes `serve?: false` for a single-node deployment.
 
 Each deferral logs one `no provider can serve <subject> here — staying silent` warning, which is
 the signal that a node has left the pool. A door that has gone quiet shows up in
